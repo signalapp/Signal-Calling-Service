@@ -16,7 +16,7 @@ use std::{
 use calling_common::{
     CheckedDataRateTracker, DataRate, DataRateTracker, DemuxId, Duration, Instant, VideoHeight,
 };
-use log::{info, trace, warn};
+use log::{debug, trace, warn};
 use metrics::event;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -514,8 +514,8 @@ impl ScalableVideoState {
         rtp_to_send
     }
 
-    /// Advances time-dependent state for all receivers and the sender, emits a periodic log
-    /// report if due, and recomputes the target send rate.
+    /// Advances time-dependent state for all receivers and the sender, emits a periodic
+    /// debug-level report if due, and recomputes the target send rate.
     pub fn tick(&mut self, now: Instant) {
         self.receivers.tick(now);
         self.sender.tick(now);
@@ -525,7 +525,9 @@ impl ScalableVideoState {
     fn log_periodic_report(&mut self, now: Instant) {
         if now >= self.next_periodic_report_time {
             self.next_periodic_report_time = now + PERIODIC_REPORT_GENERATION_PERIOD;
-            self.receivers.log_periodic_report(&self.sender);
+            if log::log_enabled!(log::Level::Debug) {
+                self.receivers.log_periodic_report(&self.sender);
+            }
         }
     }
 }
@@ -852,7 +854,7 @@ impl ScalableVideoReceiver {
         };
         let fraction_sent =
             (self.stats.n_recv > 0).then_some(self.stats.n_sent as f32 / self.stats.n_recv as f32);
-        info!(
+        debug!(
             "svc: {:?}: active-target={:?}, send-rate={:?}, stats={:?}, seqnum-offset={:?}, \
             layer={layer:?}, resolution={resolution:?}, fraction-sent={fraction_sent:?}",
             self.demux_id,
