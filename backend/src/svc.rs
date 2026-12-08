@@ -24,12 +24,11 @@ use thiserror::Error;
 
 use crate::{
     call::RtpToSend,
-    rtp,
     rtp::{
-        ActiveDecodeTargetsBitmask, DependencyDescriptor, Dti, ExtendedDescriptorFields,
+        self, ActiveDecodeTargetsBitmask, DependencyDescriptor, Dti, ExtendedDescriptorFields,
         FrameDependencyDefinition, FullFrameNumber, FullSequenceNumber, MandatoryDescriptorFields,
-        Resolution, RtpStreamAllocation, TemplateDependencyStructure, expand_frame_number,
-        packet_buffer::PacketBuffer,
+        Resolution, RtpStreamAllocation, TemplateDependencyStructure, TruncatedFrameNumber,
+        expand_frame_number, packet_buffer::PacketBuffer,
     },
     svc::{
         ScalableVideoError::{
@@ -53,6 +52,7 @@ const ASSUMED_BASE_LAYER_RATE: DataRate = DataRate::from_kbps(150);
 const MAX_VIDEO_DATA_RATE_PER_SSRC: DataRate = DataRate::from_kbps(30000);
 /// Maximum number of packets to buffer
 const PACKET_BUFFER_SIZE: usize = 5;
+
 /// A VLA rate change of at most this percentage of the old rate is not "significant" -- see
 /// `ScalableVideoSender::vla_differs_significantly`.
 ///
@@ -63,6 +63,19 @@ const PACKET_BUFFER_SIZE: usize = 5;
 ///
 /// This threshold is above the noise, and below the smallest gap between decode targets.
 const VLA_RATE_CHANGE_THRESHOLD_PCT: u64 = 9;
+
+/// The largest frame number jump a receiver sees between frames forwarded to it. A larger gap
+/// is shrunk to exactly this by shifting the outgoing frame numbers -- see
+/// `ScalableVideoReceiver::rewrite_packet`.
+///
+/// It must stay above the largest distance a frame can reference (4096 frames), so references
+/// into a gap remain missing on the receiver instead of landing on frames sent before the
+/// gap.
+///
+/// It must stay below half the 16-bit frame number space, where the receiver would unwrap the frame
+/// number backwards and drop everything until it caught up.
+const MAX_FRAME_NUMBER_JUMP: FullFrameNumber = 0x7000;
+const _: () = assert!(4096 < MAX_FRAME_NUMBER_JUMP && MAX_FRAME_NUMBER_JUMP <= 0x8000 - 4096);
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ScalableVideoError {
@@ -120,6 +133,12 @@ struct ScalableVideoReceiver {
     active_decode_target_bitmask: ActiveDecodeTargetsBitmask,
     // Current frame number
     current_frame_number: Option<FullFrameNumber>,
+    // Subtracted from incoming frame numbers so that the receiver never sees a frame number
+    // jump larger than `MAX_FRAME_NUMBER_JUMP`.
+    frame_offset: FullFrameNumber,
+    // Incoming frame number of the last packet sent to the receiver. `None` until the first
+    // packet is sent.
+    last_sent_frame_number: Option<FullFrameNumber>,
     // Current rate.
     send_rate: DataRateTracker,
     // Current send/receive stats.
@@ -538,6 +557,8 @@ impl ScalableVideoReceiver {
             demux_id,
             seqnum_offset: initial_seqnum_offset,
             current_frame_number: None,
+            frame_offset: 0,
+            last_sent_frame_number: None,
             switch_decode_target: None,
             switch_decode_target_bitmask: ActiveDecodeTargetsBitmask::Uninitialized,
             active_decode_target: None,
@@ -798,7 +819,7 @@ impl ScalableVideoReceiver {
             .dti(decode_target)
             .map_err(|_| InconsistentState)?;
         if dti != Dti::NotPresent {
-            let outbound_rtp = self.rewrite_packet(inbound_rtp, *end_of_frame)?;
+            let outbound_rtp = self.rewrite_packet(inbound_rtp, *frame_number, *end_of_frame)?;
             self.on_sent(&outbound_rtp, now);
             rtp_to_send.push((self.demux_id, outbound_rtp));
         } else {
@@ -811,10 +832,13 @@ impl ScalableVideoReceiver {
     /// Creates a copy of the given packet that includes the active decode target bitmask.
     /// If the packet already contains the dependency descriptor with the extended fields,
     /// the decode target bitmask will be updated with the current value. Otherwise, a new
-    /// decode target bitmask field will be added.
+    /// decode target bitmask field will be added. The `frame_number` parameter is
+    /// expected to be the frame number of the incoming packet. It may be rewritten if
+    /// a large frame number gap is detected.
     fn rewrite_packet(
         &mut self,
         inbound_rtp: &rtp::Packet<&[u8]>,
+        frame_number: FullFrameNumber,
         marker: bool,
     ) -> Result<rtp::Packet<Vec<u8>>, ScalableVideoError> {
         let (mut descriptor, _) = inbound_rtp
@@ -822,6 +846,25 @@ impl ScalableVideoReceiver {
             .as_ref()
             .ok_or(DependencyDescriptorNotAvailable)?
             .clone();
+
+        let mut frame_offset = self.frame_offset;
+        // Shrink any gap larger than MAX_FRAME_NUMBER_JUMP since the last frame sent, so
+        // that the receiver doesn't unwrap the frame number backwards. The receiver still
+        // sees a jump of MAX_FRAME_NUMBER_JUMP, so references into the gap stay missing.
+        //
+        // dispatch_packet drops packets of older frames, so frame_number can't be behind
+        // the last frame sent. If that ever changes, a packet from before a closed gap would
+        // need the offset in effect when its frame was sent, which isn't tracked.
+        if let Some(last_sent_frame_number) = self.last_sent_frame_number {
+            let delta = frame_number
+                .checked_sub(last_sent_frame_number)
+                .ok_or(InconsistentState)?;
+            frame_offset += delta.saturating_sub(MAX_FRAME_NUMBER_JUMP);
+        }
+
+        descriptor.mandatory_fields.frame_number =
+            (frame_number - frame_offset) as TruncatedFrameNumber;
+
         if let Some(ext_fields) = descriptor.extended_fields.as_mut() {
             ext_fields.active_decode_targets_bitmask = self.active_decode_target_bitmask;
         } else {
@@ -831,9 +874,14 @@ impl ScalableVideoReceiver {
             });
         }
         let seqnum = self.bump_seqnum(inbound_rtp.seqnum());
-        inbound_rtp
+        let packet = inbound_rtp
             .rewrite_with_dependency_descriptor(seqnum, marker, &descriptor)
-            .ok_or(FailedToCreatePacket)
+            .ok_or(FailedToCreatePacket)?;
+
+        self.frame_offset = frame_offset;
+        self.last_sent_frame_number = Some(frame_number);
+
+        Ok(packet)
     }
 
     fn log_periodic_report(&self, sender: &ScalableVideoSender) {
@@ -1330,7 +1378,8 @@ mod tests {
 
     /// 3-DT, 3-chain structure for intermediate-layer downgrade tests.
     /// Template 0: DTI=[Switch, Switch, Switch], chain deltas=[0, 0, 0] (all intact).
-    /// Template 1: DTI=[Required, Required, Required], chain deltas=[0, 0, 1] (DT2 chain references previous frame).
+    /// Template 1: DTI=[Required, Required, Required], chain deltas=[0, 0, 1]
+    /// (DT2 chain references previous frame).
     fn make_3dt_chain_structure() -> TemplateDependencyStructure {
         TemplateDependencyStructure::new(TemplateDependencyStructureFields {
             template_id_offset: 0,
@@ -2700,5 +2749,410 @@ mod tests {
 
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    // === Outgoing frame number rewriting ===
+
+    /// The frame number jump a receiver sees after a gap is shrunk.
+    const MAX_JUMP: u16 = super::MAX_FRAME_NUMBER_JUMP as u16;
+
+    /// Drives a `ScalableVideoState` packet by packet and reads back the frame numbers the
+    /// receivers get.
+    struct FrameNumberFixture {
+        state: ScalableVideoState,
+        now: Instant,
+        seqnum: u64,
+    }
+
+    impl FrameNumberFixture {
+        fn new(receivers: &[DemuxId]) -> Self {
+            let now = Instant::now();
+            let mut state = ScalableVideoState::default();
+            for receiver in receivers {
+                state.add_receiver(*receiver, now);
+            }
+            Self {
+                state,
+                now,
+                seqnum: 0,
+            }
+        }
+
+        fn next_seqnum(&mut self) -> u64 {
+            self.seqnum += 1;
+            self.seqnum
+        }
+
+        /// Hands `packet` to the sender and returns the frame number each receiver got.
+        fn send(&mut self, packet: Packet<Vec<u8>>) -> Vec<(DemuxId, u16)> {
+            let ext = self
+                .state
+                .handle_packet(&packet.borrow(), self.now)
+                .unwrap();
+            self.dispatch(packet, ext)
+        }
+
+        /// Hands the keyframe `packet` to the sender, (re)arms the given decode targets and
+        /// returns the frame number each receiver got.
+        fn send_keyframe(
+            &mut self,
+            packet: Packet<Vec<u8>>,
+            targets: &[(DemuxId, usize)],
+        ) -> Vec<(DemuxId, u16)> {
+            let ext = self
+                .state
+                .handle_packet(&packet.borrow(), self.now)
+                .unwrap();
+            for (receiver, target) in targets {
+                self.state
+                    .set_decode_target_for_receiver(*receiver, Some(*target))
+                    .unwrap();
+            }
+            self.dispatch(packet, ext)
+        }
+
+        fn dispatch(
+            &mut self,
+            packet: Packet<Vec<u8>>,
+            ext: super::ExtendedPacketInfo,
+        ) -> Vec<(DemuxId, u16)> {
+            self.state
+                .dispatch_packet(&packet.borrow(), ext, self.now)
+                .iter()
+                .map(|(receiver, packet)| (*receiver, outgoing_frame_number(packet)))
+                .collect()
+        }
+
+        fn l1t1_keyframe(&mut self, frame_number: u16) -> Packet<Vec<u8>> {
+            make_keyframe_packet(
+                self.next_seqnum(),
+                frame_number,
+                make_l1t1_structure_switch(),
+                Some(make_vla(500)),
+            )
+        }
+
+        /// Sends the L1T1 delta frames `from..=to` and returns the frame numbers `receiver` got.
+        fn send_deltas(&mut self, from: u16, to: u16, receiver: DemuxId) -> Vec<u16> {
+            (from..=to)
+                .filter_map(|frame_number| {
+                    let delta = make_delta_packet(self.next_seqnum(), frame_number);
+                    frame_number_sent_to(&self.send(delta), receiver)
+                })
+                .collect()
+        }
+
+        /// Moves the sender on from `from` to `to` (exclusive) with template 0 delta frames,
+        /// in steps small enough for the sender to expand the 16-bit frame numbers forwards,
+        /// and for a receiver that gets every step not to be renumbered.
+        fn skip(&mut self, from: u16, to: u16) -> Vec<(DemuxId, u16)> {
+            const STEP: u16 = MAX_JUMP;
+            let mut forwarded = vec![];
+            let mut frame_number = from;
+            while to.wrapping_sub(frame_number) > STEP {
+                frame_number = frame_number.wrapping_add(STEP);
+                let delta = make_delta_packet(self.next_seqnum(), frame_number);
+                forwarded.extend(self.send(delta));
+            }
+            forwarded
+        }
+
+        fn pause(&mut self, receiver: DemuxId) {
+            self.state
+                .set_decode_target_for_receiver(receiver, None)
+                .unwrap();
+        }
+    }
+
+    /// Reads the frame number from the dependency descriptor of a forwarded packet. Forwarded
+    /// packets don't keep the parsed descriptor, so this walks the two-byte header extensions
+    /// written by `rewrite_with_dependency_descriptor`.
+    fn outgoing_frame_number(packet: &Packet<Vec<u8>>) -> u16 {
+        const DEPENDENCY_DESCRIPTOR_EXT_ID: u8 = 6;
+        let serialized = packet.serialized();
+        let extensions_len = 4 * u16::from_be_bytes([serialized[14], serialized[15]]) as usize;
+        let extensions = &serialized[16..16 + extensions_len];
+        let mut i = 0;
+        while i < extensions.len() {
+            let id = extensions[i];
+            if id == 0 {
+                // Padding.
+                i += 1;
+                continue;
+            }
+            let len = extensions[i + 1] as usize;
+            let data = &extensions[i + 2..i + 2 + len];
+            if id == DEPENDENCY_DESCRIPTOR_EXT_ID {
+                // The first byte holds the start/end flags and the template ID.
+                return u16::from_be_bytes([data[1], data[2]]);
+            }
+            i += 2 + len;
+        }
+        panic!("forwarded packet has no dependency descriptor");
+    }
+
+    fn frame_number_sent_to(forwarded: &[(DemuxId, u16)], receiver: DemuxId) -> Option<u16> {
+        forwarded
+            .iter()
+            .find(|(demux_id, _)| *demux_id == receiver)
+            .map(|(_, frame_number)| *frame_number)
+    }
+
+    /// Forwards frames 0..=10 to `DEMUX_A`, pauses it while the sender moves on by `gap`
+    /// frames, then resumes it on a keyframe followed by one delta frame. Returns the frame
+    /// numbers the receiver got for those last two frames.
+    fn frame_numbers_after_pause(gap: u16) -> (u16, u16) {
+        let mut fixture = FrameNumberFixture::new(&[DEMUX_A]);
+        let kf = fixture.l1t1_keyframe(0);
+        fixture.send_keyframe(kf, &[(DEMUX_A, 0)]);
+        assert_eq!(
+            fixture.send_deltas(1, 10, DEMUX_A),
+            (1..=10).collect::<Vec<_>>()
+        );
+
+        fixture.pause(DEMUX_A);
+        let resume_at = 10u16.wrapping_add(gap);
+        assert!(fixture.skip(10, resume_at).is_empty());
+
+        let kf = fixture.l1t1_keyframe(resume_at);
+        let kf_sent = frame_number_sent_to(&fixture.send_keyframe(kf, &[(DEMUX_A, 0)]), DEMUX_A)
+            .expect("keyframe forwarded");
+        let delta_sent = fixture
+            .send_deltas(
+                resume_at.wrapping_add(1),
+                resume_at.wrapping_add(1),
+                DEMUX_A,
+            )
+            .first()
+            .copied()
+            .expect("delta frame forwarded");
+        (kf_sent, delta_sent)
+    }
+
+    #[test]
+    fn test_frame_numbers_unchanged_without_gap() {
+        let mut fixture = FrameNumberFixture::new(&[DEMUX_A]);
+        let kf = fixture.l1t1_keyframe(100);
+        let sent = fixture.send_keyframe(kf, &[(DEMUX_A, 0)]);
+        assert_eq!(frame_number_sent_to(&sent, DEMUX_A), Some(100));
+        assert_eq!(fixture.send_deltas(101, 102, DEMUX_A), vec![101, 102]);
+    }
+
+    /// A receiver that joins after the sender has passed `MAX_FRAME_NUMBER_JUMP` gets
+    /// the sender's frame numbers unchanged. Regression test: measuring the gap against the
+    /// outgoing frame number made the second keyframe of such a sender underflow the frame
+    /// number subtraction.
+    #[test]
+    fn test_first_frame_number_above_max_jump_is_not_renumbered() {
+        let mut fixture = FrameNumberFixture::new(&[DEMUX_A]);
+        let kf = fixture.l1t1_keyframe(0x9000);
+        let sent = fixture.send_keyframe(kf, &[(DEMUX_A, 0)]);
+        assert_eq!(frame_number_sent_to(&sent, DEMUX_A), Some(0x9000));
+        assert_eq!(
+            fixture.send_deltas(0x9001, 0x9002, DEMUX_A),
+            vec![0x9001, 0x9002]
+        );
+
+        let kf = fixture.l1t1_keyframe(0x9000 + 300);
+        let sent = fixture.send_keyframe(kf, &[(DEMUX_A, 0)]);
+        assert_eq!(frame_number_sent_to(&sent, DEMUX_A), Some(0x9000 + 300));
+        assert_eq!(
+            fixture.send_deltas(0x9000 + 301, 0x9000 + 301, DEMUX_A),
+            vec![0x9000 + 301]
+        );
+    }
+
+    #[test]
+    fn test_gap_after_pause_is_reduced_to_max_jump() {
+        assert_eq!(
+            frame_numbers_after_pause(0x9000),
+            (10 + MAX_JUMP, 10 + MAX_JUMP + 1)
+        );
+    }
+
+    #[test]
+    fn test_gap_of_exactly_max_jump_is_not_reduced() {
+        assert_eq!(
+            frame_numbers_after_pause(MAX_JUMP),
+            (10 + MAX_JUMP, 10 + MAX_JUMP + 1)
+        );
+    }
+
+    #[test]
+    fn test_gap_just_above_max_jump_is_reduced() {
+        assert_eq!(
+            frame_numbers_after_pause(MAX_JUMP + 1),
+            (10 + MAX_JUMP, 10 + MAX_JUMP + 1)
+        );
+    }
+
+    /// A gap just below half the frame number space is shrunk too, so that the receiver
+    /// doesn't unwrap the frame number backwards if it lost the last frames before the gap.
+    #[test]
+    fn test_gap_just_below_wraparound_is_reduced() {
+        assert_eq!(
+            frame_numbers_after_pause(0x7fff),
+            (10 + MAX_JUMP, 10 + MAX_JUMP + 1)
+        );
+    }
+
+    #[test]
+    fn test_repeated_gaps_accumulate_offset() {
+        let mut fixture = FrameNumberFixture::new(&[DEMUX_A]);
+        let kf = fixture.l1t1_keyframe(0);
+        fixture.send_keyframe(kf, &[(DEMUX_A, 0)]);
+        assert_eq!(
+            fixture.send_deltas(1, 10, DEMUX_A),
+            (1..=10).collect::<Vec<_>>()
+        );
+
+        // First gap: resume at 0x900a.
+        fixture.pause(DEMUX_A);
+        fixture.skip(10, 0x900a);
+        let kf = fixture.l1t1_keyframe(0x900a);
+        let sent = fixture.send_keyframe(kf, &[(DEMUX_A, 0)]);
+        assert_eq!(frame_number_sent_to(&sent, DEMUX_A), Some(10 + MAX_JUMP));
+        assert_eq!(
+            fixture.send_deltas(0x900b, 0x9014, DEMUX_A),
+            (10 + MAX_JUMP + 1..=10 + MAX_JUMP + 10).collect::<Vec<_>>()
+        );
+
+        // Second gap: the incoming 16-bit frame number wraps around on the way.
+        fixture.pause(DEMUX_A);
+        let resume_at = 0x9014u16.wrapping_add(0x9000);
+        fixture.skip(0x9014, resume_at);
+        let kf = fixture.l1t1_keyframe(resume_at);
+        let sent = fixture.send_keyframe(kf, &[(DEMUX_A, 0)]);
+        assert_eq!(
+            frame_number_sent_to(&sent, DEMUX_A),
+            Some(20 + 2 * MAX_JUMP)
+        );
+        assert_eq!(
+            fixture.send_deltas(resume_at + 1, resume_at + 1, DEMUX_A),
+            vec![20 + 2 * MAX_JUMP + 1]
+        );
+    }
+
+    /// Re-arming a receiver after a long pause doesn't resume forwarding on a delta frame. The
+    /// receiver requests a keyframe and resumes on it, with the gap shrunk.
+    #[test]
+    fn test_resume_after_long_pause_waits_for_keyframe() {
+        let mut fixture = FrameNumberFixture::new(&[DEMUX_A]);
+        let kf = fixture.l1t1_keyframe(0);
+        fixture.send_keyframe(kf, &[(DEMUX_A, 0)]);
+        assert_eq!(
+            fixture.send_deltas(1, 10, DEMUX_A),
+            (1..=10).collect::<Vec<_>>()
+        );
+
+        fixture.pause(DEMUX_A);
+        let resume_at = 10 + 0x9000;
+        assert!(fixture.skip(10, resume_at).is_empty());
+        assert!(!fixture.state.needs_keyframe());
+
+        fixture
+            .state
+            .set_decode_target_for_receiver(DEMUX_A, Some(0))
+            .unwrap();
+        assert!(
+            fixture
+                .send_deltas(resume_at, resume_at + 5, DEMUX_A)
+                .is_empty()
+        );
+        assert!(fixture.state.needs_keyframe());
+
+        let kf = fixture.l1t1_keyframe(resume_at + 6);
+        let sent = fixture.send(kf);
+        assert_eq!(frame_number_sent_to(&sent, DEMUX_A), Some(10 + MAX_JUMP));
+        assert_eq!(
+            fixture.send_deltas(resume_at + 7, resume_at + 7, DEMUX_A),
+            vec![10 + MAX_JUMP + 1]
+        );
+    }
+
+    /// Sets up `DEMUX_A` on DT1 of the 2-DT structure and forwards frames 0..=10 to it, then
+    /// moves the sender on by 0x9000 frames with template 0 frames, which are not present in
+    /// DT1. The receiver keeps its decode target throughout. Returns the fixture and the
+    /// frame number the sender is at.
+    fn fixture_with_gap_on_active_dt1() -> (FrameNumberFixture, u16) {
+        let mut fixture = FrameNumberFixture::new(&[DEMUX_A]);
+        let kf = make_keyframe_packet_2dt(fixture.next_seqnum(), 0, make_2dt_structure());
+        let sent = fixture.send_keyframe(kf, &[(DEMUX_A, 1)]);
+        assert_eq!(frame_number_sent_to(&sent, DEMUX_A), Some(0));
+        for frame_number in 1..=10 {
+            let packet = make_packet(fixture.next_seqnum(), frame_number, 1, true, true);
+            let sent = fixture.send(packet);
+            assert_eq!(frame_number_sent_to(&sent, DEMUX_A), Some(frame_number));
+        }
+
+        let resume_at = 10 + 0x9000;
+        assert!(fixture.skip(10, resume_at).is_empty());
+        assert_eq!(
+            fixture.state.get_decode_target_for_receiver(DEMUX_A),
+            Some(1)
+        );
+        (fixture, resume_at)
+    }
+
+    #[test]
+    fn test_gap_ending_on_delta_frame_with_active_target() {
+        let (mut fixture, resume_at) = fixture_with_gap_on_active_dt1();
+        let packet = make_packet(fixture.next_seqnum(), resume_at, 1, true, true);
+        let sent = fixture.send(packet);
+        assert_eq!(frame_number_sent_to(&sent, DEMUX_A), Some(10 + MAX_JUMP));
+    }
+
+    /// The packet carrying the start of the frame arrives last, so the frame number must not
+    /// depend on which packet of the frame is forwarded first.
+    #[test]
+    fn test_reordered_packets_after_gap_share_frame_number() {
+        let (mut fixture, resume_at) = fixture_with_gap_on_active_dt1();
+        let start_seqnum = fixture.next_seqnum();
+        let end_seqnum = fixture.next_seqnum();
+        let end = fixture.send(make_packet(end_seqnum, resume_at, 1, false, true));
+        let start = fixture.send(make_packet(start_seqnum, resume_at, 1, true, false));
+        assert_eq!(frame_number_sent_to(&end, DEMUX_A), Some(10 + MAX_JUMP));
+        assert_eq!(frame_number_sent_to(&start, DEMUX_A), Some(10 + MAX_JUMP));
+    }
+
+    #[test]
+    fn test_frame_offset_is_per_receiver() {
+        let mut fixture = FrameNumberFixture::new(&[DEMUX_A, DEMUX_B]);
+        let kf = fixture.l1t1_keyframe(0);
+        fixture.send_keyframe(kf, &[(DEMUX_A, 0), (DEMUX_B, 0)]);
+        assert_eq!(
+            fixture.send_deltas(1, 10, DEMUX_B),
+            (1..=10).collect::<Vec<_>>()
+        );
+
+        // B is paused across the gap while A keeps receiving.
+        fixture.pause(DEMUX_B);
+        let resume_at = 10 + 0x9000;
+        let skipped = fixture.skip(10, resume_at);
+        assert!(frame_number_sent_to(&skipped, DEMUX_B).is_none());
+        assert_eq!(skipped, vec![(DEMUX_A, 10 + MAX_JUMP)]);
+
+        let kf = fixture.l1t1_keyframe(resume_at);
+        let sent = fixture.send_keyframe(kf, &[(DEMUX_A, 0), (DEMUX_B, 0)]);
+        assert_eq!(frame_number_sent_to(&sent, DEMUX_A), Some(resume_at));
+        assert_eq!(frame_number_sent_to(&sent, DEMUX_B), Some(10 + MAX_JUMP));
+    }
+
+    /// `dispatch_packet` never hands `rewrite_packet` a frame older than the last one sent, so
+    /// this sets up that state directly. The packet must be rejected without touching the
+    /// offset rather than underflowing the gap computation.
+    #[test]
+    fn test_rewrite_rejects_frame_older_than_last_sent() {
+        let mut receiver = super::ScalableVideoReceiver::new(DEMUX_A, 0, Instant::now());
+        receiver.last_sent_frame_number = Some(10);
+        receiver.frame_offset = 3;
+
+        let packet = make_delta_packet(1, 5);
+        assert!(matches!(
+            receiver.rewrite_packet(&packet.borrow(), 5, true),
+            Err(InconsistentState)
+        ));
+        assert_eq!(receiver.frame_offset, 3);
+        assert_eq!(receiver.last_sent_frame_number, Some(10));
     }
 }
