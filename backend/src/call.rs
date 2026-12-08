@@ -2704,7 +2704,7 @@ impl CallInner {
         ext_info: ExtendedPacketInfo,
         now: Instant,
     ) -> Result<Vec<RtpToSend>, Error> {
-        if ext_info.needs_allocation {
+        if ext_info.needs_allocation || ext_info.sender_resumed {
             trace!("svc_dispatch_packet: packet from {sender_demux_id:?}: needs realloc");
             mixed_mode_allocator::reallocate(&mut self.clients, self.active_speaker_id, now);
         }

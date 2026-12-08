@@ -63,6 +63,9 @@ const PACKET_BUFFER_SIZE: usize = 5;
 ///
 /// This threshold is above the noise, and below the smallest gap between decode targets.
 const VLA_RATE_CHANGE_THRESHOLD_PCT: u64 = 9;
+/// A sender that sends no video for this long is treated as paused. While paused, the sender
+/// offers no decode targets to the allocator and no key frames are requested from it.
+const SENDER_PAUSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The largest frame number jump a receiver sees between frames forwarded to it. A larger gap
 /// is shrunk to exactly this by shifting the outgoing frame numbers -- see
@@ -176,6 +179,18 @@ struct ScalableVideoSender {
     // The rate tracker that is used to limit inbound video processing. All packets received
     // from the sender will be dropped while the inbound data rate is found to be excessive.
     rate_tracker: ScalableVideoDataRateTracker,
+    // When the most recent packet was received from the sender.
+    last_packet_time: Option<Instant>,
+    // Whether the sender is sending video. See SENDER_PAUSE_TIMEOUT.
+    activity: SenderActivity,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum SenderActivity {
+    #[default]
+    Active,
+    Paused,
+    Resumed,
 }
 
 /// SVC-specific Data rate tracker used to ensure that incoming SVC video is kept in check.
@@ -211,6 +226,7 @@ impl DerefMut for ScalableVideoDataRateTracker {
 pub struct ExtendedPacketInfo {
     pub full_frame_number: FullFrameNumber,
     pub needs_allocation: bool,
+    pub sender_resumed: bool,
     pub frame_dependency_definition: FrameDependencyDefinition,
     pub end_of_frame: bool,
     pub is_new_max_seqnum: bool,
@@ -390,7 +406,8 @@ impl ScalableVideoState {
     }
 
     pub fn needs_keyframe(&self) -> bool {
-        self.sender.needs_keyframe
+        // A paused sender has no frames to encode. The request goes out once it resumes.
+        self.sender.needs_keyframe && self.sender.activity != SenderActivity::Paused
     }
 
     pub fn add_receiver(&mut self, receiver_demux_id: DemuxId, now: Instant) {
@@ -425,9 +442,14 @@ impl ScalableVideoState {
     }
 
     /// Returns the list of active decode targets. This list will not include those
-    /// targets for which we did not get VLA information.
+    /// targets for which we did not get VLA information. This returned list is empty
+    /// while the sender is paused.
     pub fn get_decode_targets(&self) -> &DecodeTargetInfoList {
-        &self.sender.decode_targets
+        if self.sender.activity == SenderActivity::Paused {
+            DecodeTargetInfoList::empty()
+        } else {
+            &self.sender.decode_targets
+        }
     }
 
     /// Retrieves the currently active decode target for the given receiver.
@@ -918,6 +940,13 @@ impl ScalableVideoSender {
     fn tick(&mut self, now: Instant) {
         self.frame_tracker.do_periodic_cleanup(now);
         self.rate_tracker.update(now);
+        if self.activity != SenderActivity::Paused
+            && let Some(last_packet_time) = self.last_packet_time
+            && now.saturating_duration_since(last_packet_time) >= SENDER_PAUSE_TIMEOUT
+        {
+            trace!("svc: sender paused");
+            self.activity = SenderActivity::Paused;
+        }
     }
 
     fn update_max_inbound_seqnum(&mut self, inbound_seqnum: FullSequenceNumber) -> bool {
@@ -934,6 +963,11 @@ impl ScalableVideoSender {
         incoming_rtp: &rtp::Packet<&[u8]>,
         now: Instant,
     ) -> Result<(), ScalableVideoError> {
+        self.last_packet_time = Some(now);
+        if self.activity == SenderActivity::Paused {
+            trace!("svc: sender resumed");
+            self.activity = SenderActivity::Resumed;
+        }
         let size = incoming_rtp.size().as_bytes() as usize;
         if self.rate_tracker.push_bytes(size, now).is_err() {
             event!("calling.bandwidth.incoming.rtp_overlimit_bytes.svc", size);
@@ -1023,9 +1057,15 @@ impl ScalableVideoSender {
         };
         self.frame_tracker.update(now, packet_info)?;
 
+        let sender_resumed = self.activity == SenderActivity::Resumed;
+        if sender_resumed {
+            self.activity = SenderActivity::Active;
+        }
+
         Ok(ExtendedPacketInfo {
             full_frame_number,
             needs_allocation,
+            sender_resumed,
             frame_dependency_definition,
             end_of_frame,
             is_new_max_seqnum,
@@ -1237,13 +1277,13 @@ mod tests {
             VP8_PAYLOAD_TYPE,
         },
         svc::{
-            DecodeTargetInfo, DecodeTargetInfoList,
+            DecodeTargetInfo, DecodeTargetInfoList, SENDER_PAUSE_TIMEOUT,
             ScalableVideoError::{
                 ActiveDecodeTargetsBitmaskNotAvailable, DependencyDescriptorNotAvailable,
                 DependencyStructureNotAvailable, IncomingVideoLimitExceeded, InconsistentState,
                 InvalidDemuxId,
             },
-            ScalableVideoSender, ScalableVideoState,
+            ScalableVideoSender, ScalableVideoState, SenderActivity,
         },
     };
 
@@ -1636,6 +1676,97 @@ mod tests {
         assert!(!state.needs_keyframe());
         state.add_receiver(DEMUX_B, Instant::now());
         assert!(state.needs_keyframe());
+    }
+
+    // === sender pause ===
+
+    #[test]
+    fn test_silent_sender_pauses_and_resumes() {
+        let now = Instant::now();
+        let mut state = ScalableVideoState::default();
+        let kf = make_keyframe_packet(1, 0, make_l1t1_structure(), Some(make_vla(500)));
+        state.update_incoming_rate(&kf.borrow(), now).unwrap();
+        state.handle_packet(&kf.borrow(), now).unwrap();
+
+        state.tick(now + SENDER_PAUSE_TIMEOUT - Duration::from_millis(1));
+        assert_eq!(state.sender.activity, SenderActivity::Active);
+        state.tick(now + SENDER_PAUSE_TIMEOUT);
+        assert_eq!(state.sender.activity, SenderActivity::Paused);
+        assert!(state.get_decode_targets().is_empty());
+
+        let later = now + SENDER_PAUSE_TIMEOUT * 2;
+        let delta = make_delta_packet(2, 1);
+        state.update_incoming_rate(&delta.borrow(), later).unwrap();
+        assert_eq!(state.sender.activity, SenderActivity::Resumed);
+        assert_eq!(state.get_decode_targets().len(), 1);
+        assert!(
+            state
+                .handle_packet(&delta.borrow(), later)
+                .unwrap()
+                .sender_resumed
+        );
+        assert_eq!(state.sender.activity, SenderActivity::Active);
+
+        // Only the first packet after the pause reports the resume.
+        let delta = make_delta_packet(3, 2);
+        state.update_incoming_rate(&delta.borrow(), later).unwrap();
+        assert!(
+            !state
+                .handle_packet(&delta.borrow(), later)
+                .unwrap()
+                .sender_resumed
+        );
+    }
+
+    #[test]
+    fn test_paused_sender_defers_keyframe_request() {
+        let now = Instant::now();
+        let mut state = ScalableVideoState::default();
+        let kf = make_keyframe_packet(1, 0, make_l1t1_structure(), Some(make_vla(500)));
+        state.update_incoming_rate(&kf.borrow(), now).unwrap();
+        state.handle_packet(&kf.borrow(), now).unwrap();
+        state.tick(now + SENDER_PAUSE_TIMEOUT);
+
+        // A receiver joining during the pause doesn't trigger PLIs to a sender with no frames.
+        state.add_receiver(DEMUX_A, now + SENDER_PAUSE_TIMEOUT);
+        assert!(!state.needs_keyframe());
+
+        // The deferred request goes out as soon as the sender is back.
+        let delta = make_delta_packet(2, 1);
+        state
+            .update_incoming_rate(&delta.borrow(), now + SENDER_PAUSE_TIMEOUT * 2)
+            .unwrap();
+        assert!(state.needs_keyframe());
+    }
+
+    #[test]
+    fn test_resume_survives_failed_packet() {
+        let now = Instant::now();
+        let mut state = ScalableVideoState::default();
+        let kf = make_keyframe_packet(1, 0, make_l1t1_structure(), Some(make_vla(500)));
+        state.update_incoming_rate(&kf.borrow(), now).unwrap();
+        state.handle_packet(&kf.borrow(), now).unwrap();
+        state.tick(now + SENDER_PAUSE_TIMEOUT);
+
+        // A packet that fails handling still ends the pause, so the key frame needed to
+        // recover can be requested.
+        let later = now + SENDER_PAUSE_TIMEOUT * 2;
+        let bad = Packet::with_empty_tag(VP8_PAYLOAD_TYPE, 2, 0, 0x12345678, None, None, &[]);
+        state.update_incoming_rate(&bad.borrow(), later).unwrap();
+        assert!(state.handle_packet(&bad.borrow(), later).is_err());
+        assert_eq!(state.sender.activity, SenderActivity::Resumed);
+        assert!(state.needs_keyframe());
+
+        // The resume is reported by the next successfully handled packet.
+        let delta = make_delta_packet(3, 1);
+        state.update_incoming_rate(&delta.borrow(), later).unwrap();
+        assert!(
+            state
+                .handle_packet(&delta.borrow(), later)
+                .unwrap()
+                .sender_resumed
+        );
+        assert_eq!(state.sender.activity, SenderActivity::Active);
     }
 
     // === handle_packet errors ===
