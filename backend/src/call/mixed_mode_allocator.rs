@@ -7,7 +7,7 @@ use std::cmp::min;
 
 use calling_common::{DataRate, DemuxId, Instant, VideoHeight};
 use log::warn;
-use metrics::{metric_config::TimingOptions, time_scope};
+use metrics::{metric_config::TimingOptions, time_scope, value_histogram};
 
 use crate::{
     call::{Clients, TARGET_RATE_MINIMUM_ALLOCATION_RATIO, simulcast_helpers, svc_helpers},
@@ -41,6 +41,7 @@ pub(super) fn reallocate(clients: &mut Clients, active_speaker_id: Option<DemuxI
 
 /// The priority sender's lowest possible rate (base rate), and whether the layer or decode
 /// target carrying it is the one already being forwarded to the receiver.
+#[derive(Clone, Copy)]
 struct PrioritySenderBase {
     rate: DataRate,
     forwarded: bool,
@@ -131,6 +132,15 @@ struct SplitTargetSendRateArgs<'a> {
     svc_sender_allocation_info: &'a [SenderAllocationInfo<'a>],
     simulcast_allocatable_videos: &'a [AllocatableVideo],
 }
+struct SplitTargetSendRateResult {
+    /// The rate allocated to the SVC pool.
+    svc_target_send_rate: DataRate,
+    /// The rate allocated to the simulcast pool.
+    simulcast_target_send_rate: DataRate,
+    /// The amount of rate that was transferred between the pools in order to protect
+    /// the priority sender.
+    deficit: DataRate,
+}
 
 /// Divides `target_send_rate` between the SVC and simulcast pools. Each pool's base rate is
 /// reserved first. The surplus then goes to each pool in proportion to what it still needs to
@@ -147,7 +157,7 @@ struct SplitTargetSendRateArgs<'a> {
 /// it survives a running minimum (`min_target_send_rate`) that lags the target.
 ///
 /// Both sender lists must be sorted the way the pool allocators sort them.
-fn split_target_send_rate(args: SplitTargetSendRateArgs<'_>) -> (DataRate, DataRate) {
+fn split_target_send_rate(args: SplitTargetSendRateArgs<'_>) -> SplitTargetSendRateResult {
     /// Headroom that absorbs the truncating `DataRate` arithmetic between a pool's reservation
     /// and the budget its allocator derives from it.
     const ROUNDING_MARGIN: DataRate = DataRate::from_bps(4);
@@ -274,18 +284,23 @@ fn split_target_send_rate(args: SplitTargetSendRateArgs<'_>) -> (DataRate, DataR
             )
         };
 
-    let priority_sender =
-        get_priority_sender_info(simulcast_allocatable_videos, svc_sender_allocation_info);
-    match priority_sender {
-        Some(PrioritySenderInfo::Svc(base)) => {
-            let delta = priority_rate_to_transfer(base, svc_rate, simulcast_rate);
-            (svc_rate + delta, simulcast_rate - delta)
-        }
-        Some(PrioritySenderInfo::Simulcast(base)) => {
-            let delta = priority_rate_to_transfer(base, simulcast_rate, svc_rate);
-            (svc_rate - delta, simulcast_rate + delta)
-        }
-        None => (svc_rate, simulcast_rate),
+    let (svc_rate, simulcast_rate, deficit) =
+        match get_priority_sender_info(simulcast_allocatable_videos, svc_sender_allocation_info) {
+            Some(PrioritySenderInfo::Svc(base)) => {
+                let deficit = priority_rate_to_transfer(base, svc_rate, simulcast_rate);
+                (svc_rate + deficit, simulcast_rate - deficit, deficit)
+            }
+            Some(PrioritySenderInfo::Simulcast(base)) => {
+                let deficit = priority_rate_to_transfer(base, simulcast_rate, svc_rate);
+                (svc_rate - deficit, simulcast_rate + deficit, deficit)
+            }
+            None => (svc_rate, simulcast_rate, DataRate::ZERO),
+        };
+
+    SplitTargetSendRateResult {
+        svc_target_send_rate: svc_rate,
+        simulcast_target_send_rate: simulcast_rate,
+        deficit,
     }
 }
 
@@ -355,18 +370,25 @@ pub(super) fn allocate(
     );
 
     // Derive the actual bandwidth partition sizes.
-    let (svc_target_send_rate, simulcast_target_send_rate) =
-        split_target_send_rate(SplitTargetSendRateArgs {
-            target_send_rate: allocation_target_send_rate,
-            min_target_send_rate,
-            drain_rate: client.outgoing_queue_drain_rate,
-            svc_ideal_send_rate: svc_ideal_send_rate_uncapped,
-            simulcast_ideal_send_rate: simulcast_ideal_send_rate_uncapped,
-            svc_requested_base_rate,
-            simulcast_requested_base_rate,
-            svc_sender_allocation_info: &svc_sender_allocation_info,
-            simulcast_allocatable_videos: &simulcast_allocatable_videos,
-        });
+    let SplitTargetSendRateResult {
+        svc_target_send_rate,
+        simulcast_target_send_rate,
+        deficit,
+    } = split_target_send_rate(SplitTargetSendRateArgs {
+        target_send_rate: allocation_target_send_rate,
+        min_target_send_rate,
+        drain_rate: client.outgoing_queue_drain_rate,
+        svc_ideal_send_rate: svc_ideal_send_rate_uncapped,
+        simulcast_ideal_send_rate: simulcast_ideal_send_rate_uncapped,
+        svc_requested_base_rate,
+        simulcast_requested_base_rate,
+        svc_sender_allocation_info: &svc_sender_allocation_info,
+        simulcast_allocatable_videos: &simulcast_allocatable_videos,
+    });
+
+    if deficit > DataRate::ZERO {
+        value_histogram!("calling.allocator.deficit.kbps", deficit.as_kbps() as usize);
+    }
 
     // Adjust the drain rates
     let simulcast_drain_rate = scale_to_pool_share(
@@ -454,6 +476,15 @@ mod tests {
         simulcast::AllocatableVideoLayer,
         svc::{DecodeTargetInfo, DecodeTargetInfoList, MAX_EXPECTED_CLIENTS},
     };
+
+    /// Splits the target like `split_target_send_rate`, returning just the two pools' rates.
+    fn split_rates(args: SplitTargetSendRateArgs<'_>) -> (DataRate, DataRate) {
+        let result = split_target_send_rate(args);
+        (
+            result.svc_target_send_rate,
+            result.simulcast_target_send_rate,
+        )
+    }
 
     fn kbps(kbps: u64) -> DataRate {
         DataRate::from_kbps(kbps)
@@ -717,7 +748,7 @@ mod tests {
                 return false;
             }
 
-            let (svc_budget, simulcast_budget) = split_target_send_rate(SplitTargetSendRateArgs {
+            let (svc_budget, simulcast_budget) = split_rates(SplitTargetSendRateArgs {
                 target_send_rate: target,
                 min_target_send_rate: min_target,
                 drain_rate,
@@ -893,7 +924,7 @@ mod tests {
         // One SVC sender dominating the ideal demand alongside a single VP8 sender. The
         // simulcast pool's proportional share alone would be ~70kbps, below its 150kbps base
         // layer, which would forward nothing at all.
-        let (svc_budget, simulcast_budget) = split_target_send_rate(SplitTargetSendRateArgs {
+        let (svc_budget, simulcast_budget) = split_rates(SplitTargetSendRateArgs {
             target_send_rate: kbps(1000),
             min_target_send_rate: kbps(1000),
             drain_rate: DataRate::ZERO,
@@ -918,7 +949,7 @@ mod tests {
     fn test_split_falls_back_to_proportional_when_bases_do_not_fit() {
         // Base layers total 350kbps against a 100kbps budget, so neither pool can be made
         // whole; the split degrades to straight proportional.
-        let (svc_budget, simulcast_budget) = split_target_send_rate(SplitTargetSendRateArgs {
+        let (svc_budget, simulcast_budget) = split_rates(SplitTargetSendRateArgs {
             target_send_rate: kbps(100),
             min_target_send_rate: kbps(100),
             drain_rate: DataRate::ZERO,
@@ -943,18 +974,17 @@ mod tests {
             for simulcast_ideal in [0, 100, 1500, 20_000] {
                 for svc_base in [0, 150, 900] {
                     for simulcast_base in [0, 150, 900] {
-                        let (svc_budget, simulcast_budget) =
-                            split_target_send_rate(SplitTargetSendRateArgs {
-                                target_send_rate: target,
-                                min_target_send_rate: target,
-                                drain_rate: DataRate::ZERO,
-                                svc_ideal_send_rate: kbps(svc_ideal),
-                                simulcast_ideal_send_rate: kbps(simulcast_ideal),
-                                svc_requested_base_rate: kbps(svc_base),
-                                simulcast_requested_base_rate: kbps(simulcast_base),
-                                svc_sender_allocation_info: &[],
-                                simulcast_allocatable_videos: &[],
-                            });
+                        let (svc_budget, simulcast_budget) = split_rates(SplitTargetSendRateArgs {
+                            target_send_rate: target,
+                            min_target_send_rate: target,
+                            drain_rate: DataRate::ZERO,
+                            svc_ideal_send_rate: kbps(svc_ideal),
+                            simulcast_ideal_send_rate: kbps(simulcast_ideal),
+                            svc_requested_base_rate: kbps(svc_base),
+                            simulcast_requested_base_rate: kbps(simulcast_base),
+                            svc_sender_allocation_info: &[],
+                            simulcast_allocatable_videos: &[],
+                        });
 
                         assert!(
                             svc_budget + simulcast_budget <= target,
@@ -975,7 +1005,7 @@ mod tests {
         // fraction, the scaled minimum can never exceed the pool's budget -- which is what
         // simulcast::allocate_send_rate needs for "existing layers >= different layers".
         let target = kbps(1000);
-        let (_svc_budget, simulcast_budget) = split_target_send_rate(SplitTargetSendRateArgs {
+        let (_svc_budget, simulcast_budget) = split_rates(SplitTargetSendRateArgs {
             target_send_rate: target,
             min_target_send_rate: target,
             drain_rate: DataRate::ZERO,
@@ -1001,7 +1031,7 @@ mod tests {
     fn test_split_allocates_nothing_when_the_client_requests_zero() {
         // A client asking for max_kbps: 0 caps the whole allocation budget at zero, whatever
         // congestion control says the link can carry.
-        let (svc_budget, simulcast_budget) = split_target_send_rate(SplitTargetSendRateArgs {
+        let (svc_budget, simulcast_budget) = split_rates(SplitTargetSendRateArgs {
             target_send_rate: DataRate::ZERO,
             min_target_send_rate: DataRate::ZERO,
             drain_rate: DataRate::ZERO,
@@ -1050,7 +1080,7 @@ mod tests {
 
     #[test]
     fn test_split_allocates_nothing_without_demand() {
-        let (svc_budget, simulcast_budget) = split_target_send_rate(SplitTargetSendRateArgs {
+        let (svc_budget, simulcast_budget) = split_rates(SplitTargetSendRateArgs {
             target_send_rate: kbps(1000),
             min_target_send_rate: kbps(1000),
             drain_rate: DataRate::ZERO,
@@ -1070,7 +1100,7 @@ mod tests {
     fn test_split_gives_the_whole_budget_to_the_only_pool_with_demand() {
         // An SVC-only call: the simulcast pool has no senders, so it must not hold back any
         // of the receiver's budget.
-        let (svc_budget, simulcast_budget) = split_target_send_rate(SplitTargetSendRateArgs {
+        let (svc_budget, simulcast_budget) = split_rates(SplitTargetSendRateArgs {
             target_send_rate: kbps(1000),
             min_target_send_rate: kbps(1000),
             drain_rate: DataRate::ZERO,
@@ -1104,7 +1134,7 @@ mod tests {
 
         for (svc_ideal, simulcast_ideal) in [(kbps(9900), kbps(100)), (kbps(100), kbps(9900))] {
             let split = |svc_sender_allocation_info, simulcast_allocatable_videos| {
-                split_target_send_rate(SplitTargetSendRateArgs {
+                split_rates(SplitTargetSendRateArgs {
                     target_send_rate: kbps(1000),
                     min_target_send_rate: kbps(1000),
                     drain_rate: DataRate::ZERO,
@@ -1130,7 +1160,7 @@ mod tests {
         // share (837kbps) is more than its reservation (750kbps), while the simulcast pool's
         // share (63kbps) is short of its own (300kbps). The SVC pool keeps its reservation and
         // the simulcast pool gets the rest, rather than the SVC pool keeping the excess.
-        let (svc_budget, simulcast_budget) = split_target_send_rate(SplitTargetSendRateArgs {
+        let (svc_budget, simulcast_budget) = split_rates(SplitTargetSendRateArgs {
             target_send_rate: kbps(900),
             min_target_send_rate: kbps(900),
             drain_rate: DataRate::ZERO,
@@ -1175,7 +1205,7 @@ mod tests {
         let svc_base = svc::allocator::calculate_base_rate(&svc_senders, &svc_ideal_targets);
         let simulcast_ideal = simulcast::ideal_send_rate(&simulcast_videos);
         let simulcast_base = simulcast::requested_base_rate(&simulcast_videos, DataRate::MAX);
-        let (svc_budget, simulcast_budget) = split_target_send_rate(SplitTargetSendRateArgs {
+        let (svc_budget, simulcast_budget) = split_rates(SplitTargetSendRateArgs {
             target_send_rate: target,
             min_target_send_rate: target,
             drain_rate: DataRate::ZERO,
@@ -1248,7 +1278,7 @@ mod tests {
             let svc_base = svc::allocator::calculate_base_rate(&svc_senders, &svc_ideal_targets);
             let simulcast_ideal = simulcast::ideal_send_rate(&simulcast_videos);
             let simulcast_base = simulcast::requested_base_rate(&simulcast_videos, DataRate::MAX);
-            let (svc_budget, simulcast_budget) = split_target_send_rate(SplitTargetSendRateArgs {
+            let (svc_budget, simulcast_budget) = split_rates(SplitTargetSendRateArgs {
                 target_send_rate: target,
                 min_target_send_rate: target,
                 drain_rate: DataRate::ZERO,
@@ -1326,7 +1356,7 @@ mod tests {
         // 1161kbps. Splitting all 1850kbps by ideal rates would instead give the SVC pool
         // 1355kbps, more than it can use, and the simulcast pool 1045kbps, short of the
         // speaker's 1125kbps layer.
-        let (svc_budget, simulcast_budget) = split_target_send_rate(SplitTargetSendRateArgs {
+        let (svc_budget, simulcast_budget) = split_rates(SplitTargetSendRateArgs {
             target_send_rate: target,
             min_target_send_rate: target,
             drain_rate: DataRate::ZERO,
@@ -1406,7 +1436,7 @@ mod tests {
         // goes to the simulcast pool: 650kbps, enough for the speaker's 450kbps layer. Splitting
         // the 500kbps by ideal rates would instead give the SVC pool 390kbps it can't use, and
         // leave the simulcast pool 260kbps, enough only for the speaker's 150kbps layer.
-        let (svc_budget, simulcast_budget) = split_target_send_rate(SplitTargetSendRateArgs {
+        let (svc_budget, simulcast_budget) = split_rates(SplitTargetSendRateArgs {
             target_send_rate: target,
             min_target_send_rate: target,
             drain_rate: DataRate::ZERO,
@@ -1454,5 +1484,125 @@ mod tests {
             simulcast_result[&speaker].layer_index, 1,
             "speaker not at 360p: simulcast budget {simulcast_budget}"
         );
+    }
+
+    /// Splits `target` between an SVC pool whose only sender, requested at 720p with a 100kbps
+    /// base rate and a 500kbps ideal rate, is the priority sender, and a simulcast pool that dominates
+    /// the ideal demand (95%) with 6Mbps of base rates and a 9.5Mbps ideal rate, as 40 thumbnails
+    /// would. Its one listed sender is requested
+    /// at 360p, below the SVC sender. There's no drain, and the running minimum is at the target.
+    fn split_with_svc_priority_sender(target: DataRate) -> SplitTargetSendRateResult {
+        let svc_lists = generate_svc_pool_entries(kbps(100), 1);
+        let svc_senders = get_sender_allocation_info(&svc_lists);
+        let mut simulcast_videos = generate_simulcast_entries(kbps(150), 1);
+        simulcast_videos[0].requested_height = VideoHeight::from(LAYER_HEIGHTS[1]);
+        simulcast_videos[0].ideal_layer_index = simulcast::ideal_video_layer_index(
+            simulcast_videos[0].requested_height,
+            &simulcast_videos[0].layers,
+        );
+        split_target_send_rate(SplitTargetSendRateArgs {
+            target_send_rate: target,
+            min_target_send_rate: target,
+            drain_rate: DataRate::ZERO,
+            svc_ideal_send_rate: kbps(500),
+            simulcast_ideal_send_rate: kbps(9500),
+            svc_requested_base_rate: kbps(100),
+            simulcast_requested_base_rate: kbps(6000),
+            svc_sender_allocation_info: &svc_senders,
+            simulcast_allocatable_videos: &simulcast_videos,
+        })
+    }
+
+    #[test]
+    fn test_split_reports_no_deficit_when_the_priority_pool_covers_its_sender() {
+        // At 10Mbps both reservations fit, and the SVC pool's reservation alone covers the
+        // priority sender's base rate, so nothing is moved.
+        let result = split_with_svc_priority_sender(kbps(10_000));
+        assert_eq!(result.deficit, DataRate::ZERO);
+    }
+
+    #[test]
+    fn test_split_reports_the_rate_moved_to_the_priority_pool_as_deficit() {
+        // At 1Mbps the reservations don't fit, so the split is proportional and the SVC pool's
+        // 5% share (50kbps) is short of the priority sender's base rate plus the 4bps rounding
+        // margin. The difference is moved from the simulcast pool and reported as the deficit.
+        let result = split_with_svc_priority_sender(kbps(1000));
+        assert_eq!(result.deficit, DataRate::from_bps(50_004));
+        assert_eq!(result.svc_target_send_rate, DataRate::from_bps(100_004));
+        assert_eq!(
+            result.svc_target_send_rate + result.simulcast_target_send_rate,
+            kbps(1000)
+        );
+    }
+
+    #[test]
+    fn test_split_reports_no_deficit_when_the_priority_sender_cannot_fit() {
+        // At 50kbps not even the whole target covers the priority sender's 100kbps base rate,
+        // so nothing is moved for it.
+        let result = split_with_svc_priority_sender(kbps(50));
+        assert_eq!(result.deficit, DataRate::ZERO);
+    }
+
+    #[test]
+    fn test_get_priority_sender_info_finds_none_without_senders() {
+        assert!(get_priority_sender_info(&[], &[]).is_none());
+    }
+
+    #[test]
+    fn test_get_priority_sender_info_finds_an_svc_priority_sender() {
+        // An SVC sender requested at 720p, above the simulcast speaker at 360p.
+        let svc_lists = generate_svc_pool_entries(kbps(100), 1);
+        let mut svc_senders = get_sender_allocation_info(&svc_lists);
+        let mut simulcast_videos = generate_simulcast_entries(kbps(150), 1);
+        simulcast_videos[0].requested_height = VideoHeight::from(LAYER_HEIGHTS[1]);
+        simulcast_videos[0].ideal_layer_index = simulcast::ideal_video_layer_index(
+            simulcast_videos[0].requested_height,
+            &simulcast_videos[0].layers,
+        );
+        simulcast_videos[0].interesting = Some(Instant::now());
+
+        let Some(PrioritySenderInfo::Svc(base)) =
+            get_priority_sender_info(&simulcast_videos, &svc_senders)
+        else {
+            panic!("the SVC sender is the priority sender");
+        };
+        assert_eq!(base.rate, kbps(100));
+        assert!(!base.forwarded);
+
+        // Once its lowest decode target is being forwarded, the base is reported as forwarded.
+        svc_senders[0].active_decode_target = Some(0);
+        let Some(PrioritySenderInfo::Svc(base)) =
+            get_priority_sender_info(&simulcast_videos, &svc_senders)
+        else {
+            panic!("the SVC sender is the priority sender");
+        };
+        assert!(base.forwarded);
+    }
+
+    #[test]
+    fn test_get_priority_sender_info_finds_a_simulcast_priority_sender() {
+        // The simulcast speaker and an SVC sender are both requested at 720p, so the speaker wins
+        // on when it last became the active speaker.
+        let svc_lists = generate_svc_pool_entries(kbps(100), 1);
+        let svc_senders = get_sender_allocation_info(&svc_lists);
+        let mut simulcast_videos = generate_simulcast_entries(kbps(150), 1);
+        simulcast_videos[0].interesting = Some(Instant::now());
+
+        let Some(PrioritySenderInfo::Simulcast(base)) =
+            get_priority_sender_info(&simulcast_videos, &svc_senders)
+        else {
+            panic!("the simulcast speaker is the priority sender");
+        };
+        assert_eq!(base.rate, kbps(150));
+        assert!(!base.forwarded);
+
+        // Once its lowest layer is being forwarded, the base is reported as forwarded.
+        simulcast_videos[0].allocated_layer_index = Some(0);
+        let Some(PrioritySenderInfo::Simulcast(base)) =
+            get_priority_sender_info(&simulcast_videos, &svc_senders)
+        else {
+            panic!("the simulcast speaker is the priority sender");
+        };
+        assert!(base.forwarded);
     }
 }
