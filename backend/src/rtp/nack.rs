@@ -41,6 +41,11 @@ impl NackSender {
                 }
                 Greater => {
                     let prev_max_received = std::mem::replace(max_received, seqnum);
+                    // Prune the cache by flushing all seqnums that are older than the oldest
+                    // seqnum allowed by this NACK sender's limit.
+                    let seqnum_range_start = seqnum.saturating_sub(self.limit as u64);
+                    self.sent_by_seqnum
+                        .remove_all_smaller_than(&seqnum_range_start);
                     let mut missing_range = prev_max_received.saturating_add(1)..seqnum;
                     let missing_count = missing_range.end - missing_range.start;
                     if missing_count > (self.limit as u64) {

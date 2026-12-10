@@ -59,7 +59,7 @@ use crate::{
     rtp::TemplateDependencyStructure,
     sfu::CallSignalingInfo,
     simulcast::AllocatableVideoLayer,
-    svc::{ExtendedPacketInfo, ScalableVideoError, ScalableVideoState},
+    svc::{ScalableVideoError, ScalableVideoState},
 };
 
 pub const CLIENT_SERVER_DATA_SSRC: rtp::Ssrc = 1;
@@ -1523,6 +1523,58 @@ impl CallInner {
             .collect()
     }
 
+    fn forward_svc_rtp(
+        &mut self,
+        sender_demux_id: DemuxId,
+        incoming_rtp: &rtp::Packet<&[u8]>,
+        now: Instant,
+    ) -> Result<Vec<RtpToSend>, Error> {
+        if !incoming_rtp.is_vp9() {
+            return Ok(vec![]);
+        }
+        let Some(scalable_video_state) = self
+            .clients
+            .get_mut(sender_demux_id)
+            .ok_or(UnknownDemuxId(sender_demux_id))?
+            .scalable_video_state
+            .as_mut()
+        else {
+            return Ok(vec![]);
+        };
+        scalable_video_state
+            .update_incoming_rate(incoming_rtp, now)
+            .map_err(|_| IncomingVideoLimitExceeded)?;
+        let Some(buffered) = scalable_video_state.enqueue_packet(incoming_rtp) else {
+            return Ok(vec![]);
+        };
+        let incoming_rtp = buffered.borrow();
+        let ext_info = match scalable_video_state.handle_packet(&incoming_rtp, now) {
+            Ok(ext_info) => ext_info,
+            // Filter out StalePacket errors here; instead of flagging it as an unexpected error,
+            // we'll simply drop the packet.
+            Err(ScalableVideoError::StalePacket) => return Ok(vec![]),
+            Err(e) => return Err(e.into()),
+        };
+
+        let scalable_video_state = if ext_info.needs_allocation || ext_info.sender_resumed {
+            // The dependency structure or the decode targets changed, or the sender resumed
+            // after a pause (its decode targets were hidden from the allocator while it was
+            // paused), so the call has to be reallocated before the packet is dispatched.
+            // That needs all the clients, so the sender has to be looked up again afterwards.
+            trace!("forward_svc_rtp: packet from {sender_demux_id:?}: needs realloc");
+            mixed_mode_allocator::reallocate(&mut self.clients, self.active_speaker_id, now);
+            self.clients
+                .get_mut(sender_demux_id)
+                .ok_or(UnknownDemuxId(sender_demux_id))?
+                .scalable_video_state
+                .as_mut()
+                .expect("must be an SVC client")
+        } else {
+            scalable_video_state
+        };
+        Ok(scalable_video_state.dispatch_packet(&incoming_rtp, ext_info, now))
+    }
+
     fn handle_device_to_sfu_inner(
         &mut self,
         proto: protos::DeviceToSfu,
@@ -1682,21 +1734,7 @@ impl CallInner {
         let rtp_to_send = match layer_id {
             LayerId::Audio => self.forward_audio_rtp(sender_demux_id, &incoming_rtp),
             LayerId::RtpData => self.forward_data_rtp(sender_demux_id, &incoming_rtp),
-            LayerId::Svc => match sender.scalable_video_state.as_mut() {
-                Some(scalable_video_state) if incoming_rtp.is_vp9() => {
-                    scalable_video_state
-                        .update_incoming_rate(&incoming_rtp, now)
-                        .map_err(|_| IncomingVideoLimitExceeded)?;
-                    if let Some(buffered) = scalable_video_state.enqueue_packet(&incoming_rtp) {
-                        let incoming_rtp = buffered.borrow();
-                        let ext_info = scalable_video_state.handle_packet(&incoming_rtp, now)?;
-                        self.svc_dispatch_packet(sender_demux_id, &incoming_rtp, ext_info, now)?
-                    } else {
-                        vec![]
-                    }
-                }
-                _ => vec![],
-            },
+            LayerId::Svc => self.forward_svc_rtp(sender_demux_id, &incoming_rtp, now)?,
             _ => {
                 if incoming_rtp.is_vp8() {
                     if sender.update_incoming_video_rate_and_resolution(&incoming_rtp, now)? {
@@ -2695,28 +2733,6 @@ impl CallInner {
 
     fn call_tags_from(call_type: CallType, client_count: usize) -> StaticStrTagsRef {
         CALL_TAG_VALUES.get(&(call_type, client_count.into()))
-    }
-
-    fn svc_dispatch_packet(
-        &mut self,
-        sender_demux_id: DemuxId,
-        packet: &rtp::Packet<&[u8]>,
-        ext_info: ExtendedPacketInfo,
-        now: Instant,
-    ) -> Result<Vec<RtpToSend>, Error> {
-        if ext_info.needs_allocation || ext_info.sender_resumed {
-            trace!("svc_dispatch_packet: packet from {sender_demux_id:?}: needs realloc");
-            mixed_mode_allocator::reallocate(&mut self.clients, self.active_speaker_id, now);
-        }
-        let sender = self
-            .clients
-            .get_mut(sender_demux_id)
-            .ok_or(UnknownDemuxId(sender_demux_id))?;
-        let state = sender
-            .scalable_video_state
-            .as_mut()
-            .expect("must be an SVC client");
-        Ok(state.dispatch_packet(packet, ext_info, now))
     }
 }
 

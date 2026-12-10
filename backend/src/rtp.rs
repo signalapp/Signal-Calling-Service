@@ -210,9 +210,13 @@ impl Default for SsrcState {
         Self {
             max_seqnum: Self::DEFAULT_MAX_SEQNUM,
             seqnum_reuse_detector: SequenceNumberReuseDetector::default(),
-            // A 1KB RTCP payload with 4 bytes each would allow only 250
+            // Set the NACK sender's limit to match the limit imposed by
+            // SequenceNumberReuseDetector
+            // Note: A 1KB RTCP payload with 4 bytes each would allow only 250
             // in the worst case scenario.
-            nack_sender: NackSender::new(250),
+            nack_sender: NackSender::new(
+                SequenceNumberReuseDetector::LAST_RELATIVE_TO_FIRST as usize,
+            ),
             rtcp_report_sender: RtcpReportSender::new(Instant::now()),
         }
     }

@@ -39,6 +39,16 @@ impl<K: Ord, V> KeySortedCache<K, V> {
         self.value_by_key.remove(key);
     }
 
+    pub fn remove_all_smaller_than(&mut self, smallest: &K) {
+        while self
+            .value_by_key
+            .first_key_value()
+            .is_some_and(|(key, _)| key < smallest)
+        {
+            self.value_by_key.pop_first();
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.value_by_key.is_empty()
     }

@@ -4,10 +4,12 @@
 //
 
 pub mod allocator;
-mod frame_tracker;
-mod simple_bitset;
+mod frame_delivery_tracker;
+mod seqnum_history;
+mod sliding_bit_window;
 
 use std::{
+    cmp::max,
     fmt::Debug,
     ops::{Deref, DerefMut},
     sync::LazyLock,
@@ -34,9 +36,10 @@ use crate::{
         ScalableVideoError::{
             ActiveDecodeTargetsBitmaskNotAvailable, DependencyDescriptorNotAvailable,
             DependencyStructureNotAvailable, FailedToCreatePacket, IncomingVideoLimitExceeded,
-            InconsistentState, InvalidDemuxId, InvalidTemplateId,
+            InconsistentState, InvalidDemuxId, InvalidTemplateId, StalePacket,
         },
-        frame_tracker::{FrameTracker, PacketInfo},
+        frame_delivery_tracker::FrameDeliveryTracker,
+        seqnum_history::SeqnumHistory,
     },
 };
 
@@ -52,7 +55,6 @@ const ASSUMED_BASE_LAYER_RATE: DataRate = DataRate::from_kbps(150);
 const MAX_VIDEO_DATA_RATE_PER_SSRC: DataRate = DataRate::from_kbps(30000);
 /// Maximum number of packets to buffer
 const PACKET_BUFFER_SIZE: usize = 5;
-
 /// A VLA rate change of at most this percentage of the old rate is not "significant" -- see
 /// `ScalableVideoSender::vla_differs_significantly`.
 ///
@@ -94,10 +96,10 @@ pub enum ScalableVideoError {
     InconsistentState,
     #[error("Invalid template ID")]
     InvalidTemplateId,
+    #[error("Stale packet")]
+    StalePacket,
     #[error("Active decode targets bitmask is not available")]
     ActiveDecodeTargetsBitmaskNotAvailable,
-    #[error("Frame tracker error")]
-    FrameTrackerError(#[from] frame_tracker::FrameTrackerError),
     #[error("Incoming video limit exceeded")]
     IncomingVideoLimitExceeded,
 }
@@ -106,7 +108,6 @@ pub enum ScalableVideoError {
 struct Stats {
     n_recv: usize,
     n_sent: usize,
-    n_chain_broken: usize,
     n_decode_target_switch: usize,
 }
 
@@ -132,15 +133,24 @@ struct ScalableVideoReceiver {
     switch_decode_target_bitmask: ActiveDecodeTargetsBitmask,
     // The active decode target
     active_decode_target: Option<DecodeTarget>,
-    // The active deocode target bitmask
+    // The active decode target bitmask
     active_decode_target_bitmask: ActiveDecodeTargetsBitmask,
+    // Frame number of the last keyframe forwarded for the active decode target. The
+    // receiver's decoder restarted on it, so late packets of earlier frames are not needed.
+    // `None` until a keyframe is forwarded, and after forwarding is suppressed.
+    last_keyframe_number: Option<FullFrameNumber>,
     // Current frame number
     current_frame_number: Option<FullFrameNumber>,
+    // Which of the most recent frames had at least one packet forwarded to the receiver.
+    frame_delivery_tracker: FrameDeliveryTracker,
+    // What happened to the most recent inbound packets, so that late packets can be forwarded
+    // with the outbound seqnums they would have had.
+    seqnum_history: SeqnumHistory,
     // Subtracted from incoming frame numbers so that the receiver never sees a frame number
     // jump larger than `MAX_FRAME_NUMBER_JUMP`.
     frame_offset: FullFrameNumber,
-    // Incoming frame number of the last packet sent to the receiver. `None` until the first
-    // packet is sent.
+    // Incoming frame number of the newest packet sent to the receiver. `None` until the first
+    // packet is sent. Late packets of older frames don't move it back.
     last_sent_frame_number: Option<FullFrameNumber>,
     // Current rate.
     send_rate: DataRateTracker,
@@ -166,10 +176,10 @@ struct ScalableVideoSender {
     active_decode_targets_bitmask: ActiveDecodeTargetsBitmask,
     // Allocation details for the RTP video layers.
     video_layer_allocation: RtpStreamAllocation,
-    // Frame tracker for this sender. Keeps track of which frames have been
-    // fully received and which frames are currently in flight.
-    frame_tracker: FrameTracker,
     max_frame_number: FullFrameNumber,
+    // Frame number of the frame to which the most recent packet that changed the dependency
+    // structure, active decode targets bitmask or VLA belonged.
+    last_state_update_frame_number: Option<FullFrameNumber>,
     // List of `DecodeTargetInfo` structures containing information about each
     // available target in the scalable video stream. This information is
     // updated whenever a new template dependency structure is received.
@@ -290,10 +300,6 @@ impl Stats {
 
     fn inc_sent(&mut self) {
         Self::inc(&mut self.n_sent);
-    }
-
-    fn inc_chain_broken(&mut self) {
-        Self::inc(&mut self.n_chain_broken);
     }
 
     fn inc_decode_target_switch(&mut self) {
@@ -503,11 +509,11 @@ impl ScalableVideoState {
     pub fn handle_packet(
         &mut self,
         inbound_rtp: &rtp::Packet<&[u8]>,
-        now: Instant,
+        _now: Instant,
     ) -> Result<ExtendedPacketInfo, ScalableVideoError> {
         let size = inbound_rtp.size();
         event!("calling.svc.inbound.bytes", size.as_bytes() as usize);
-        match self.sender.handle_packet(inbound_rtp, now) {
+        match self.sender.handle_packet(inbound_rtp) {
             Ok(ext_info) => {
                 // Allocation is required if the underlying dependency structure has been
                 // updated. Reset decode targets for all receivers since they could/are
@@ -531,6 +537,10 @@ impl ScalableVideoState {
                     self.sender.needs_keyframe = true;
                     event!("calling.svc.inbound.invalid_template");
                     Err(InvalidTemplateId)
+                }
+                StalePacket => {
+                    event!("calling.svc.inbound.stale_packet");
+                    Err(StalePacket)
                 }
                 e => {
                     trace!("svc: error: {e}");
@@ -585,6 +595,9 @@ impl ScalableVideoReceiver {
             switch_decode_target_bitmask: ActiveDecodeTargetsBitmask::Uninitialized,
             active_decode_target: None,
             active_decode_target_bitmask: ActiveDecodeTargetsBitmask::Uninitialized,
+            last_keyframe_number: None,
+            frame_delivery_tracker: FrameDeliveryTracker::new(),
+            seqnum_history: SeqnumHistory::new(),
             send_rate: DataRateTracker::default(),
             stats: Stats::default(),
         }
@@ -596,6 +609,7 @@ impl ScalableVideoReceiver {
     fn on_dropped_packet(&mut self, ext_info: &ExtendedPacketInfo) {
         if ext_info.is_new_max_seqnum {
             self.seqnum_offset += 1;
+            self.seqnum_history.on_newest_dropped();
         }
     }
 
@@ -631,53 +645,7 @@ impl ScalableVideoReceiver {
         }
     }
 
-    /// Attempts to downgrade the currently selected active decode target by checking
-    /// the chains of the available lower decode targets, looking for the best one with
-    /// its chain intact. Once an appropriate decode target is found, the switch is
-    /// immediately made. Otherwise, forwarding to the receiver is suppressed.
-    ///
-    /// Returns `true` if forwarding was suppressed, in which case nothing can be forwarded to
-    /// the receiver until the next keyframe.
-    fn on_chain_broken(
-        &mut self,
-        sender: &ScalableVideoSender,
-        frame_dep: &FrameDependencyDefinition,
-    ) -> Result<bool, ScalableVideoError> {
-        self.stats.inc_chain_broken();
-        let (Some(active_decode_target), Some(current_frame_number)) =
-            (self.active_decode_target, self.current_frame_number)
-        else {
-            return Ok(false);
-        };
-        let (Some(bitmask), Some(size)) = (
-            sender.active_decode_targets_bitmask.bitmask(),
-            sender.active_decode_targets_bitmask.size(),
-        ) else {
-            self.suppress_forwarding();
-            return Ok(true);
-        };
-
-        let mut selected_target = None;
-        for target in (0..=active_decode_target).rev() {
-            if bitmask & (1 << target) != 0
-                && sender.is_chain_intact(target, current_frame_number, frame_dep)?
-            {
-                selected_target = Some((target, size));
-                break;
-            }
-        }
-
-        if selected_target.is_some() {
-            self.request_decode_target_switch(selected_target);
-            self.switch_decode_target();
-            Ok(false)
-        } else {
-            self.suppress_forwarding();
-            Ok(true)
-        }
-    }
-
-    /// Removes the currently selecte active decode target and clears the pending decode
+    /// Removes the currently selected active decode target and clears the pending decode
     /// target switch request.
     fn suppress_forwarding(&mut self) {
         trace!("svc: {:?}: suppressing forwarding", self.demux_id);
@@ -685,6 +653,7 @@ impl ScalableVideoReceiver {
         self.active_decode_target_bitmask = ActiveDecodeTargetsBitmask::Uninitialized;
         self.switch_decode_target = None;
         self.switch_decode_target_bitmask = ActiveDecodeTargetsBitmask::Uninitialized;
+        self.last_keyframe_number = None;
     }
 
     /// Requests a decode target switch. The actual switch will be performed at a later point,
@@ -759,14 +728,95 @@ impl ScalableVideoReceiver {
         }
     }
 
+    /// Returns the outbound seqnum to forward a late packet with, or `None`
+    /// if it has to be dropped.
+    ///
+    /// The following requirements need to be met:
+    ///
+    /// - the frame belongs to the receiver -- part of it was already forwarded to
+    ///   the receiver, or the active decode target includes it, in case all of it
+    ///   was lost upstream,
+    /// - the frame isn't older than the last keyframe forwarded to the receiver
+    /// - the frame is less than `MAX_FRAME_NUMBER_JUMP` behind the last frame sent, so its
+    ///   outbound frame number is still known -- see `rewrite_packet`,
+    /// - the outbound seqnum is still known.
+    fn late_packet_outbound_seqnum(
+        &self,
+        inbound_seqnum: FullSequenceNumber,
+        frame_number: FullFrameNumber,
+        frame_dep: &FrameDependencyDefinition,
+    ) -> Option<FullSequenceNumber> {
+        let (Some(decode_target), Some(last_keyframe_number)) =
+            (self.active_decode_target, self.last_keyframe_number)
+        else {
+            return None;
+        };
+        if frame_number < last_keyframe_number {
+            return None;
+        }
+        if self
+            .last_sent_frame_number
+            .is_some_and(|last_sent_frame_number| {
+                last_sent_frame_number.saturating_sub(frame_number) >= MAX_FRAME_NUMBER_JUMP
+            })
+        {
+            return None;
+        }
+        let belongs_to_receiver = self
+            .frame_delivery_tracker
+            .at_least_one_packet_forwarded(frame_number)
+            || frame_dep
+                .dti(decode_target)
+                .is_ok_and(|v| v != Dti::NotPresent);
+        if !belongs_to_receiver {
+            return None;
+        }
+        self.seqnum_history
+            .late_outbound_seqnum(inbound_seqnum, self.seqnum_offset)
+    }
+
+    /// Invoked to determine if a keyframe should be requested in response to a packet
+    /// of an earlier frame that can no longer be forwarded.
+    ///
+    /// Returns `true` if a keyframe is needed. This means that the frame was sent after
+    /// the receiver's decoder last restarted, and it is part of the chain protecting the
+    /// active decode target, so every later frame of that target depends on it.
+    ///
+    /// Losing any other frame only costs the frames that reference it directly,
+    /// and the decoder resumes on the next chain frame.
+    fn late_packet_needs_keyframe(
+        &self,
+        sender: &ScalableVideoSender,
+        frame_dep: &FrameDependencyDefinition,
+        frame_number: FullFrameNumber,
+    ) -> bool {
+        let (Some(decode_target), Some(last_keyframe_number), Some(bitmask)) = (
+            self.active_decode_target,
+            self.last_keyframe_number,
+            sender.active_decode_targets_bitmask.bitmask(),
+        ) else {
+            return false;
+        };
+        if frame_number < last_keyframe_number {
+            return false;
+        }
+        let Some(chain_index) = sender.get_chain_index_for_decode_target(decode_target) else {
+            return false;
+        };
+        frame_dep
+            .template_dependency_structure()
+            .is_part_of_active_chain(bitmask, chain_index, frame_dep)
+            .unwrap_or(false)
+    }
+
     /// This method manages packet forwarding for the receiver. If there is a pending request to
     /// switch the decode target, it will be evaluated here, prior to the evaluation of the packet.
     /// Finally, if the packet is determined that it can be forwarded, it will be added to
     /// the `rtp_to_send` list.
     ///
     /// This method returns `true` if this receiver requires a keyframe from the sender. This will
-    /// happen if a pending decode target switch is waiting for a keyframe, or if a broken chain
-    /// forced forwarding to be suppressed.
+    /// happen if a pending decode target switch is waiting for a keyframe, or if a late packet
+    /// of a frame on the chain protecting the active decode target can no longer be forwarded.
     fn dispatch_packet(
         &mut self,
         inbound_rtp: &rtp::Packet<&[u8]>,
@@ -775,6 +825,53 @@ impl ScalableVideoReceiver {
         now: Instant,
         rtp_to_send: &mut Vec<RtpToSend>,
     ) -> Result<bool, ScalableVideoError> {
+        if ext_info.is_new_max_seqnum {
+            self.seqnum_history.on_new_max_seqnum(inbound_rtp.seqnum());
+        }
+        let (forwarded, needs_keyframe) =
+            self.dispatch_packet_inner(inbound_rtp, ext_info, sender, now, rtp_to_send)?;
+        if forwarded {
+            self.seqnum_history.on_forwarded(inbound_rtp.seqnum());
+            self.frame_delivery_tracker
+                .on_packet_forwarded(ext_info.full_frame_number);
+        }
+        Ok(needs_keyframe)
+    }
+
+    /// Rewrites the given packet for the receiver and queues it to be sent. If the packet
+    /// carries the dependency structure, it is the first packet of a keyframe, so late
+    /// packets of earlier frames are no longer needed.
+    fn forward_packet(
+        &mut self,
+        inbound_rtp: &rtp::Packet<&[u8]>,
+        frame_number: FullFrameNumber,
+        seqnum: FullSequenceNumber,
+        marker: bool,
+        now: Instant,
+        rtp_to_send: &mut Vec<RtpToSend>,
+    ) -> Result<(), ScalableVideoError> {
+        let outbound_rtp = self.rewrite_packet(inbound_rtp, seqnum, frame_number, marker)?;
+        self.on_sent(&outbound_rtp, now);
+        rtp_to_send.push((self.demux_id, outbound_rtp));
+        if inbound_rtp
+            .dependency_descriptor
+            .as_ref()
+            .is_some_and(|(descriptor, _)| descriptor.is_key_frame())
+        {
+            self.last_keyframe_number = self.last_keyframe_number.max(Some(frame_number));
+        }
+        Ok(())
+    }
+
+    /// Returns a `(forwarded: bool, needs_keyframe: bool)` tuple.
+    fn dispatch_packet_inner(
+        &mut self,
+        inbound_rtp: &rtp::Packet<&[u8]>,
+        ext_info: &ExtendedPacketInfo,
+        sender: &ScalableVideoSender,
+        now: Instant,
+        rtp_to_send: &mut Vec<RtpToSend>,
+    ) -> Result<(bool, bool), ScalableVideoError> {
         let ExtendedPacketInfo {
             frame_dependency_definition: frame_dep,
             full_frame_number: frame_number,
@@ -784,11 +881,30 @@ impl ScalableVideoReceiver {
 
         self.stats.inc_recv();
 
-        // If this is a packet that belongs to one of the previous frames we'll reject it
-        // (since we're not buffering packet (yet?)).
+        // Handle late packets and retransmissions.
         if self.current_frame_number.is_some_and(|v| v > *frame_number) {
-            self.on_dropped_packet(ext_info);
-            return Ok(false);
+            let result = if let Some(seqnum) =
+                self.late_packet_outbound_seqnum(inbound_rtp.seqnum(), *frame_number, frame_dep)
+            {
+                // We can forward the late/retransmitted packet.
+                self.forward_packet(
+                    inbound_rtp,
+                    *frame_number,
+                    seqnum,
+                    *end_of_frame,
+                    now,
+                    rtp_to_send,
+                )?;
+                (true, false)
+            } else {
+                // Otherwise drop it, but determine if we need to send out a PLI to the sender
+                // proactively, without waiting for one from the receiver.
+                self.on_dropped_packet(ext_info);
+                let needs_keyframe =
+                    self.late_packet_needs_keyframe(sender, frame_dep, *frame_number);
+                (false, needs_keyframe)
+            };
+            return Ok(result);
         }
 
         let mut needs_keyframe = false;
@@ -822,9 +938,6 @@ impl ScalableVideoReceiver {
                 };
                 if can_switch {
                     self.switch_decode_target();
-                    if !sender.is_chain_intact(switch_target, *frame_number, frame_dep)? {
-                        needs_keyframe |= self.on_chain_broken(sender, frame_dep)?;
-                    }
                 }
             }
         }
@@ -834,21 +947,27 @@ impl ScalableVideoReceiver {
         // receiver, in which case a keyframe would be wasted.
         let Some(decode_target) = self.active_decode_target else {
             self.on_dropped_packet(ext_info);
-            return Ok(needs_keyframe);
+            return Ok((false, needs_keyframe));
         };
 
         let dti = frame_dep
             .dti(decode_target)
             .map_err(|_| InconsistentState)?;
         if dti != Dti::NotPresent {
-            let outbound_rtp = self.rewrite_packet(inbound_rtp, *frame_number, *end_of_frame)?;
-            self.on_sent(&outbound_rtp, now);
-            rtp_to_send.push((self.demux_id, outbound_rtp));
+            let seqnum = self.bump_seqnum(inbound_rtp.seqnum());
+            self.forward_packet(
+                inbound_rtp,
+                *frame_number,
+                seqnum,
+                *end_of_frame,
+                now,
+                rtp_to_send,
+            )?;
+            Ok((true, needs_keyframe))
         } else {
             self.on_dropped_packet(ext_info);
+            Ok((false, needs_keyframe))
         }
-
-        Ok(needs_keyframe)
     }
 
     /// Creates a copy of the given packet that includes the active decode target bitmask.
@@ -860,6 +979,7 @@ impl ScalableVideoReceiver {
     fn rewrite_packet(
         &mut self,
         inbound_rtp: &rtp::Packet<&[u8]>,
+        seqnum: FullSequenceNumber,
         frame_number: FullFrameNumber,
         marker: bool,
     ) -> Result<rtp::Packet<Vec<u8>>, ScalableVideoError> {
@@ -874,14 +994,14 @@ impl ScalableVideoReceiver {
         // that the receiver doesn't unwrap the frame number backwards. The receiver still
         // sees a jump of MAX_FRAME_NUMBER_JUMP, so references into the gap stay missing.
         //
-        // dispatch_packet drops packets of older frames, so frame_number can't be behind
-        // the last frame sent. If that ever changes, a packet from before a closed gap would
-        // need the offset in effect when its frame was sent, which isn't tracked.
+        // A late packet of an earlier frame keeps the current offset. This must still be
+        // the one that the frame was sent with.
         if let Some(last_sent_frame_number) = self.last_sent_frame_number {
-            let delta = frame_number
-                .checked_sub(last_sent_frame_number)
-                .ok_or(InconsistentState)?;
-            frame_offset += delta.saturating_sub(MAX_FRAME_NUMBER_JUMP);
+            if let Some(delta) = frame_number.checked_sub(last_sent_frame_number) {
+                frame_offset += delta.saturating_sub(MAX_FRAME_NUMBER_JUMP);
+            } else if last_sent_frame_number - frame_number >= MAX_FRAME_NUMBER_JUMP {
+                return Err(InconsistentState);
+            }
         }
 
         descriptor.mandatory_fields.frame_number =
@@ -895,13 +1015,13 @@ impl ScalableVideoReceiver {
                 ..Default::default()
             });
         }
-        let seqnum = self.bump_seqnum(inbound_rtp.seqnum());
+
         let packet = inbound_rtp
             .rewrite_with_dependency_descriptor(seqnum, marker, &descriptor)
             .ok_or(FailedToCreatePacket)?;
 
         self.frame_offset = frame_offset;
-        self.last_sent_frame_number = Some(frame_number);
+        self.last_sent_frame_number = self.last_sent_frame_number.max(Some(frame_number));
 
         Ok(packet)
     }
@@ -938,7 +1058,6 @@ impl ScalableVideoReceiver {
 
 impl ScalableVideoSender {
     fn tick(&mut self, now: Instant) {
-        self.frame_tracker.do_periodic_cleanup(now);
         self.rate_tracker.update(now);
         if self.activity != SenderActivity::Paused
             && let Some(last_packet_time) = self.last_packet_time
@@ -1010,52 +1129,70 @@ impl ScalableVideoSender {
     fn handle_packet(
         &mut self,
         incoming_rtp: &rtp::Packet<&[u8]>,
-        now: Instant,
     ) -> Result<ExtendedPacketInfo, ScalableVideoError> {
         let (descriptor, _) = incoming_rtp
             .dependency_descriptor
             .as_ref()
             .ok_or(DependencyDescriptorNotAvailable)?;
 
-        let is_new_max_seqnum = self.update_max_inbound_seqnum(incoming_rtp.seqnum());
-
-        let vla_updated = self.update_vla(incoming_rtp);
-
-        // RingRTC only sends VLA updates on keyframes, where any resulting forwarding
-        // suppression is resolved by the same packet. An update on a delta frame may
-        // suppress forwarding for all receivers until the next keyframe.
-        //
-        // Note: We will also receive VLAs on spatial layer drops.
-        if vla_updated && !descriptor.is_key_frame() {
-            event!("calling.svc.vla_updated_on_delta_frame");
-        }
-
-        let needs_allocation = self.update_dependency_state(descriptor, vla_updated);
-
-        // Forwarding suppression on a delta frame, whatever the cause (VLA, active decode
-        // targets bitmask, ...), stalls all receivers until the next keyframe.
-        if needs_allocation && !descriptor.is_key_frame() {
-            event!("calling.svc.forwarding_suppressed_on_delta_frame");
-        }
-
-        let frame_dependency_definition = self.get_frame_dependency_structure(descriptor)?;
-
         let MandatoryDescriptorFields {
-            start_of_frame,
             end_of_frame,
             frame_number,
             ..
         } = descriptor.mandatory_fields;
         let full_frame_number = expand_frame_number(frame_number, &mut self.max_frame_number);
         let seqnum = incoming_rtp.seqnum();
+        let is_new_max_seqnum = self.update_max_inbound_seqnum(seqnum);
 
-        let packet_info = PacketInfo {
-            frame_number: full_frame_number,
-            start_frame_flag: start_of_frame,
-            end_frame_flag: end_of_frame,
-            seqnum,
+        let needs_allocation = if self
+            .last_state_update_frame_number
+            .is_none_or(|v| v <= full_frame_number)
+        {
+            let vla_updated = self.update_vla(incoming_rtp);
+
+            // RingRTC only sends VLA updates on keyframes, where any resulting forwarding
+            // suppression is resolved by the same packet. An update on a delta frame may
+            // suppress forwarding for all receivers until the next keyframe.
+            //
+            // Note: We will also receive VLAs on spatial layer drops.
+            if vla_updated && !descriptor.is_key_frame() {
+                event!("calling.svc.vla_updated_on_delta_frame");
+            }
+
+            let (needs_allocation, carries_state) =
+                self.update_dependency_state(descriptor, vla_updated);
+
+            // Move the marker if VLA is present or if the descriptor carries state.
+            let vla_present = incoming_rtp
+                .video_layers_allocation
+                .as_ref()
+                .is_some_and(|vla| !vla.is_empty());
+            if carries_state || vla_present {
+                self.last_state_update_frame_number =
+                    max(self.last_state_update_frame_number, Some(full_frame_number));
+            }
+
+            // Forwarding suppression on a delta frame, whatever the cause (VLA, active decode
+            // targets bitmask, ...), stalls all receivers until the next keyframe.
+            if needs_allocation && !descriptor.is_key_frame() {
+                event!("calling.svc.forwarding_suppressed_on_delta_frame");
+            }
+
+            needs_allocation
+        } else {
+            false
         };
-        self.frame_tracker.update(now, packet_info)?;
+
+        // Make sure that the packet maps to a valid template ID. We also want to differentiate
+        // between new packets with invalid template IDs and the old, perhaps retransmitted,
+        // packets with invalid template IDs since we want to be able to handle them
+        // differently.
+        let frame_dependency_definition =
+            self.get_frame_dependency_structure(descriptor)
+                .map_err(|e| match e {
+                    InvalidTemplateId if !is_new_max_seqnum => StalePacket,
+                    e => e,
+                })?;
 
         let sender_resumed = self.activity == SenderActivity::Resumed;
         if sender_resumed {
@@ -1190,12 +1327,14 @@ impl ScalableVideoSender {
         Ok(targets_updated)
     }
 
+    /// Returns a `(update: bool, carried_state: bool)` tuple.
     fn update_dependency_state(
         &mut self,
         descriptor: &DependencyDescriptor,
         vla_updated: bool,
-    ) -> bool {
+    ) -> (bool, bool) {
         let mut needs_update = vla_updated;
+        let mut carries_state = false;
 
         if let Some(ExtendedDescriptorFields {
             template_dependency_structure: dependency_structure,
@@ -1205,23 +1344,25 @@ impl ScalableVideoSender {
         {
             if dependency_structure.is_some() {
                 needs_update = true;
+                carries_state = true;
                 trace!("svc: dependency structure: {dependency_structure:?}");
                 self.dependency_structure = dependency_structure.clone();
                 self.needs_keyframe = false;
             }
-            if (bitmask.is_available() || bitmask.is_all_implicitly_active())
-                && self.active_decode_targets_bitmask != *bitmask
-            {
-                needs_update = true;
-                trace!("svc: bitmask: {bitmask:?}");
-                self.active_decode_targets_bitmask = *bitmask;
+            if bitmask.is_available() || bitmask.is_all_implicitly_active() {
+                carries_state = true;
+                if self.active_decode_targets_bitmask != *bitmask {
+                    needs_update = true;
+                    trace!("svc: bitmask: {bitmask:?}");
+                    self.active_decode_targets_bitmask = *bitmask;
+                }
             }
         }
         if !needs_update {
-            return false;
+            return (false, carries_state);
         }
         match self.update_decode_targets() {
-            Ok(targets_updated) => targets_updated,
+            Ok(targets_updated) => (targets_updated, carries_state),
             Err(e) => {
                 // Keep processing the packet (it's usually the keyframe's first packet), but
                 // stop the allocator from using the stale decode targets until the next
@@ -1230,37 +1371,16 @@ impl ScalableVideoSender {
                 warn!("svc: failed to update decode targets: {e}");
                 self.active_decode_targets_bitmask = ActiveDecodeTargetsBitmask::Uninitialized;
                 self.needs_keyframe = true;
-                false
+                (false, carries_state)
             }
         }
     }
 
-    fn is_chain_intact(
-        &self,
-        decode_target: DecodeTarget,
-        frame_number: FullFrameNumber,
-        frame_dep: &FrameDependencyDefinition,
-    ) -> Result<bool, ScalableVideoError> {
-        let chain_index = self
-            .decode_targets
+    /// Returns the index of the chain protecting the given decode target, if known.
+    fn get_chain_index_for_decode_target(&self, decode_target: DecodeTarget) -> Option<usize> {
+        self.decode_targets
             .get(decode_target)
-            .ok_or(InconsistentState)?
-            .chain_index;
-        let frame_delta = match frame_dep.custom_chains.as_ref() {
-            Some(chains) => chains.get(chain_index).ok_or(InconsistentState)?,
-            None => {
-                let template = frame_dep.template();
-                template.chains.get(chain_index).ok_or(InconsistentState)?
-            }
-        };
-        if *frame_delta == 0 {
-            Ok(true)
-        } else {
-            let frame_number = frame_number
-                .checked_sub(*frame_delta as FullFrameNumber)
-                .ok_or(InconsistentState)?;
-            Ok(self.frame_tracker.is_complete(frame_number))
-        }
+            .map(|v| v.chain_index)
     }
 }
 
@@ -1274,14 +1394,14 @@ mod tests {
             ActiveDecodeTargetsBitmask, DependencyDescriptor, Dti, ExtendedDescriptorFields,
             Fdiffs, Layer, MandatoryDescriptorFields, Packet, Resolution, RtpStreamAllocation,
             SpatialLayer, Template, TemplateDependencyStructure, TemplateDependencyStructureFields,
-            VP8_PAYLOAD_TYPE,
+            VP9_PAYLOAD_TYPE,
         },
         svc::{
             DecodeTargetInfo, DecodeTargetInfoList, SENDER_PAUSE_TIMEOUT,
             ScalableVideoError::{
                 ActiveDecodeTargetsBitmaskNotAvailable, DependencyDescriptorNotAvailable,
                 DependencyStructureNotAvailable, IncomingVideoLimitExceeded, InconsistentState,
-                InvalidDemuxId,
+                InvalidDemuxId, InvalidTemplateId, StalePacket,
             },
             ScalableVideoSender, ScalableVideoState, SenderActivity,
         },
@@ -1366,7 +1486,7 @@ mod tests {
             }),
         };
         let mut packet = Packet::with_dependency_descriptor(
-            VP8_PAYLOAD_TYPE,
+            VP9_PAYLOAD_TYPE,
             seqnum,
             0,
             0x12345678,
@@ -1387,7 +1507,7 @@ mod tests {
             },
             extended_fields: None,
         };
-        Packet::with_dependency_descriptor(VP8_PAYLOAD_TYPE, seqnum, 0, 0x12345678, descriptor, &[])
+        Packet::with_dependency_descriptor(VP9_PAYLOAD_TYPE, seqnum, 0, 0x12345678, descriptor, &[])
     }
 
     fn make_vla(kbps: u64) -> Vec<RtpStreamAllocation> {
@@ -1413,89 +1533,7 @@ mod tests {
             },
             extended_fields: None,
         };
-        Packet::with_dependency_descriptor(VP8_PAYLOAD_TYPE, seqnum, 0, 0x12345678, descriptor, &[])
-    }
-
-    /// 3-DT, 3-chain structure for intermediate-layer downgrade tests.
-    /// Template 0: DTI=[Switch, Switch, Switch], chain deltas=[0, 0, 0] (all intact).
-    /// Template 1: DTI=[Required, Required, Required], chain deltas=[0, 0, 1]
-    /// (DT2 chain references previous frame).
-    fn make_3dt_chain_structure() -> TemplateDependencyStructure {
-        TemplateDependencyStructure::new(TemplateDependencyStructureFields {
-            template_id_offset: 0,
-            decode_target_count: 3,
-            chain_count: 3,
-            max_layer: Layer::zero(),
-            layers: [Layer::zero(), Layer::zero(), Layer::zero()].into(),
-            templates: vec![
-                Template {
-                    layer: Layer::zero(),
-                    dtis: [Dti::Switch, Dti::Switch, Dti::Switch].into(),
-                    fdiffs: Fdiffs::default(),
-                    chains: [0u8, 0u8, 0u8].into(),
-                },
-                Template {
-                    layer: Layer::zero(),
-                    dtis: [Dti::Required, Dti::Required, Dti::Required].into(),
-                    fdiffs: Fdiffs::default(),
-                    chains: [0u8, 0u8, 1u8].into(),
-                },
-                Template {
-                    layer: Layer::zero(),
-                    dtis: [Dti::Required, Dti::Required, Dti::Required].into(),
-                    fdiffs: Fdiffs::default(),
-                    chains: [0u8, 0u8, 1u8].into(),
-                },
-            ],
-            decode_target_layers: [Layer::zero(), Layer::zero(), Layer::zero()].into(),
-            decode_target_chain_indices: Some([0u8, 1u8, 2u8].into()),
-            resolutions: Some(
-                [Resolution {
-                    width: 640,
-                    height: 360,
-                }]
-                .into(),
-            ),
-        })
-    }
-
-    /// 3-DT structure for exercising chain breaks. Decode target N uses chain N.
-    ///
-    /// - Template 0 (the one `make_keyframe_packet_3dt` uses): every chain intact.
-    /// - Template 1: DT2's chain has frame delta 1 while DT0's and DT1's stay intact, so a
-    ///   frame dispatched without its predecessor breaks only DT2.
-    /// - Template 2: every chain has frame delta 1, so no target survives.
-    ///
-    /// Every template marks all targets `Switch`, because `on_chain_broken` is only reachable
-    /// when a pending switch commits on the same frame whose chain turns out to be broken.
-    fn make_3dt_chain_break_structure() -> TemplateDependencyStructure {
-        let switchable = |chains: [u8; 3]| Template {
-            layer: Layer::zero(),
-            dtis: [Dti::Switch, Dti::Switch, Dti::Switch].into(),
-            fdiffs: Fdiffs::default(),
-            chains: chains.into(),
-        };
-        TemplateDependencyStructure::new(TemplateDependencyStructureFields {
-            template_id_offset: 0,
-            decode_target_count: 3,
-            chain_count: 3,
-            max_layer: Layer::zero(),
-            layers: [Layer::zero(), Layer::zero(), Layer::zero()].into(),
-            templates: vec![
-                switchable([0, 0, 0]),
-                switchable([0, 0, 1]),
-                switchable([1, 1, 1]),
-            ],
-            decode_target_layers: [Layer::zero(), Layer::zero(), Layer::zero()].into(),
-            decode_target_chain_indices: Some([0u8, 1u8, 2u8].into()),
-            resolutions: Some(
-                [Resolution {
-                    width: 640,
-                    height: 360,
-                }]
-                .into(),
-            ),
-        })
+        Packet::with_dependency_descriptor(VP9_PAYLOAD_TYPE, seqnum, 0, 0x12345678, descriptor, &[])
     }
 
     fn make_keyframe_packet_3dt(
@@ -1520,7 +1558,7 @@ mod tests {
             }),
         };
         let mut packet = Packet::with_dependency_descriptor(
-            VP8_PAYLOAD_TYPE,
+            VP9_PAYLOAD_TYPE,
             seqnum,
             0,
             0x12345678,
@@ -1634,7 +1672,7 @@ mod tests {
             }),
         };
         let mut packet = Packet::with_dependency_descriptor(
-            VP8_PAYLOAD_TYPE,
+            VP9_PAYLOAD_TYPE,
             seqnum,
             0,
             0x12345678,
@@ -1751,7 +1789,7 @@ mod tests {
         // A packet that fails handling still ends the pause, so the key frame needed to
         // recover can be requested.
         let later = now + SENDER_PAUSE_TIMEOUT * 2;
-        let bad = Packet::with_empty_tag(VP8_PAYLOAD_TYPE, 2, 0, 0x12345678, None, None, &[]);
+        let bad = Packet::with_empty_tag(VP9_PAYLOAD_TYPE, 2, 0, 0x12345678, None, None, &[]);
         state.update_incoming_rate(&bad.borrow(), later).unwrap();
         assert!(state.handle_packet(&bad.borrow(), later).is_err());
         assert_eq!(state.sender.activity, SenderActivity::Resumed);
@@ -1774,7 +1812,7 @@ mod tests {
     #[test]
     fn test_handle_packet_without_dependency_descriptor_returns_error() {
         let mut state = ScalableVideoState::default();
-        let packet = Packet::with_empty_tag(VP8_PAYLOAD_TYPE, 100, 0, 0x12345678, None, None, &[]);
+        let packet = Packet::with_empty_tag(VP9_PAYLOAD_TYPE, 100, 0, 0x12345678, None, None, &[]);
         assert!(matches!(
             state.handle_packet(&packet.borrow(), Instant::now()),
             Err(DependencyDescriptorNotAvailable)
@@ -2232,6 +2270,653 @@ mod tests {
         assert_eq!(fwd3[0].1.seqnum(), emitted + 1);
     }
 
+    /// L1T3 structure with WebRTC's DTIs and real fdiffs, so that only template 0 is a
+    /// keyframe. DT0 = T0, DT1 = T0 + T1, DT2 = T0 + T1 + T2. Frames follow the T0, T2, T1, T2
+    /// pattern (see `l1t3_template`), and the single chain protects the T0 frames: T1 frames
+    /// are only referenced by the T2 frame that follows them, and T2 frames by none.
+    fn make_l1t3_structure() -> TemplateDependencyStructure {
+        make_l1t3_structure_with_offset(0)
+    }
+
+    /// `make_l1t3_structure`, with its template IDs starting at `template_id_offset`.
+    fn make_l1t3_structure_with_offset(template_id_offset: usize) -> TemplateDependencyStructure {
+        let t0 = Layer {
+            spatial_id: 0,
+            temporal_id: 0,
+        };
+        let t1 = Layer {
+            spatial_id: 0,
+            temporal_id: 1,
+        };
+        let t2 = Layer {
+            spatial_id: 0,
+            temporal_id: 2,
+        };
+        let template = |layer, dtis: [Dti; 3], fdiff: Option<u8>, chain: u8| Template {
+            layer,
+            dtis: dtis.into(),
+            fdiffs: fdiff.map_or_else(Fdiffs::default, |v| [v].into()),
+            chains: [chain].into(),
+        };
+        TemplateDependencyStructure::new(TemplateDependencyStructureFields {
+            template_id_offset,
+            decode_target_count: 3,
+            chain_count: 1,
+            max_layer: t2,
+            layers: [t0, t0, t1, t2, t2].into(),
+            templates: vec![
+                // 0: Keyframe.
+                template(t0, [Dti::Switch, Dti::Switch, Dti::Switch], None, 0),
+                // 1: T0 delta, references the previous T0 frame.
+                template(t0, [Dti::Switch, Dti::Switch, Dti::Switch], Some(4), 4),
+                // 2: T1 delta, references the preceding T0 frame. A switch point for DT2.
+                template(
+                    t1,
+                    [Dti::NotPresent, Dti::Discardable, Dti::Switch],
+                    Some(2),
+                    2,
+                ),
+                // 3: T2 delta right after a T0 frame.
+                template(
+                    t2,
+                    [Dti::NotPresent, Dti::NotPresent, Dti::Discardable],
+                    Some(1),
+                    1,
+                ),
+                // 4: T2 delta right after a T1 frame.
+                template(
+                    t2,
+                    [Dti::NotPresent, Dti::NotPresent, Dti::Discardable],
+                    Some(1),
+                    3,
+                ),
+            ],
+            decode_target_layers: [t0, t1, t2].into(),
+            decode_target_chain_indices: Some([0u8, 0u8, 0u8].into()),
+            resolutions: Some(
+                [Resolution {
+                    width: 640,
+                    height: 360,
+                }]
+                .into(),
+            ),
+        })
+    }
+
+    /// Returns the `make_l1t3_structure` delta template used by the given frame.
+    fn l1t3_template(frame_number: u16) -> u8 {
+        match frame_number % 4 {
+            0 => 1,
+            1 => 3,
+            2 => 2,
+            _ => 4,
+        }
+    }
+
+    /// Keyframe carrying `make_l1t3_structure` and a VLA with a rate for each temporal layer.
+    fn make_l1t3_keyframe(seqnum: u64, frame_number: u16) -> Packet<Vec<u8>> {
+        let mut kf = make_keyframe_packet_3dt(seqnum, frame_number, make_l1t3_structure());
+        kf.video_layers_allocation = Some(vec![vec![SpatialLayer {
+            temporal_layer_rates: vec![
+                DataRate::from_kbps(200),
+                DataRate::from_kbps(300),
+                DataRate::from_kbps(500),
+            ],
+            size: None,
+        }]]);
+        kf
+    }
+
+    /// Starts a receiver on `decode_target` with an L1T3 keyframe as frame 0.
+    fn state_with_l1t3_receiver(decode_target: usize) -> (ScalableVideoState, Instant) {
+        let now = Instant::now();
+        let mut state = ScalableVideoState::default();
+        state.add_receiver(DEMUX_A, now);
+
+        let kf = make_l1t3_keyframe(1, 0);
+        let ext = state.handle_packet(&kf.borrow(), now).unwrap();
+        state
+            .set_decode_target_for_receiver(DEMUX_A, Some(decode_target))
+            .unwrap();
+        state.dispatch_packet(&kf.borrow(), ext, now);
+        assert_eq!(
+            state.receivers.get(DEMUX_A).unwrap().active_decode_target,
+            Some(decode_target)
+        );
+        assert!(!state.needs_keyframe());
+
+        (state, now)
+    }
+
+    /// Sends one packet of an L1T3 delta frame. Each frame has room for two packets, with
+    /// seqnums `2 * frame_number + 1` (the start of the frame) and `2 * frame_number + 2`, so
+    /// that a packet sent late keeps its original seqnum. Returns `true` if the packet was
+    /// forwarded to the receiver.
+    fn send_l1t3_packet(
+        state: &mut ScalableVideoState,
+        now: Instant,
+        frame_number: u16,
+        start: bool,
+        end: bool,
+    ) -> bool {
+        forward_l1t3_packet(state, now, frame_number, start, end).is_some()
+    }
+
+    /// Like `send_l1t3_packet`, but returns the outbound seqnum of the packet forwarded to the
+    /// receiver, if any.
+    fn forward_l1t3_packet(
+        state: &mut ScalableVideoState,
+        now: Instant,
+        frame_number: u16,
+        start: bool,
+        end: bool,
+    ) -> Option<u64> {
+        let seqnum = 2 * frame_number as u64 + if start { 1 } else { 2 };
+        let packet = make_packet(
+            seqnum,
+            frame_number,
+            l1t3_template(frame_number),
+            start,
+            end,
+        );
+        let ext = state.handle_packet(&packet.borrow(), now).unwrap();
+        state
+            .dispatch_packet(&packet.borrow(), ext, now)
+            .iter()
+            .find(|(demux_id, _)| *demux_id == DEMUX_A)
+            .map(|(_, packet)| packet.seqnum())
+    }
+
+    /// Sends an L1T3 delta frame as a single packet. Returns `true` if it was forwarded.
+    fn send_l1t3_frame(state: &mut ScalableVideoState, now: Instant, frame_number: u16) -> bool {
+        send_l1t3_packet(state, now, frame_number, true, true)
+    }
+
+    #[test]
+    fn test_late_non_chain_packet_does_not_request_keyframe() {
+        let (mut state, now) = state_with_l1t3_receiver(1);
+
+        // Frame 3 (T2) is lost upstream. DT1 doesn't include T2, so the packet is not forwarded,
+        // and frame 3 isn't on the chain, so no keyframe is needed.
+        for frame_number in [1, 2, 4] {
+            send_l1t3_frame(&mut state, now, frame_number);
+        }
+        assert!(!send_l1t3_frame(&mut state, now, 3));
+        assert!(!state.needs_keyframe());
+    }
+
+    #[test]
+    fn test_late_packet_of_frame_lost_in_full_is_forwarded() {
+        let (mut state, now) = state_with_l1t3_receiver(1);
+
+        // Frame 4 (T0) is lost upstream in full. Frame 6 (T1) references it.
+        for frame_number in [1, 2, 3, 5] {
+            send_l1t3_frame(&mut state, now, frame_number);
+        }
+        assert!(send_l1t3_frame(&mut state, now, 6));
+
+        // No part of frame 4 was forwarded, but DT1 includes it, so its retransmission is
+        // forwarded into its gap, and no keyframe is needed.
+        assert!(send_l1t3_frame(&mut state, now, 4));
+        assert!(!state.needs_keyframe());
+        assert!(
+            state
+                .receivers
+                .get(DEMUX_A)
+                .unwrap()
+                .frame_delivery_tracker
+                .at_least_one_packet_forwarded(4)
+        );
+    }
+
+    #[test]
+    fn test_late_chain_packet_from_before_switch_is_forwarded() {
+        let (mut state, now) = state_with_l1t3_receiver(1);
+
+        // Frame 4 (T0) loses its second packet upstream, so the receiver only gets part of it.
+        for frame_number in 1..=3 {
+            send_l1t3_frame(&mut state, now, frame_number);
+        }
+        assert!(send_l1t3_packet(&mut state, now, 4, true, false));
+        for frame_number in 5..=9 {
+            send_l1t3_frame(&mut state, now, frame_number);
+        }
+
+        // Frame 10 (T1) is a switch point for DT2, which is not a keyframe. The switch only
+        // checks the latest link of the chain, frame 8, which is complete, so it goes ahead.
+        state
+            .set_decode_target_for_receiver(DEMUX_A, Some(2))
+            .unwrap();
+        assert!(send_l1t3_frame(&mut state, now, 10));
+        assert_eq!(
+            state.receivers.get(DEMUX_A).unwrap().active_decode_target,
+            Some(2)
+        );
+
+        // The retransmission of frame 4's second packet is still forwarded after the switch,
+        // and no keyframe is needed.
+        assert!(send_l1t3_packet(&mut state, now, 4, false, true));
+        assert!(!state.needs_keyframe());
+    }
+
+    #[test]
+    fn test_late_packet_before_keyframe_is_not_needed() {
+        let (mut state, now) = state_with_l1t3_receiver(1);
+
+        // Frame 4 (T0) is lost upstream, and a keyframe follows.
+        for frame_number in [1, 2, 3, 5, 6, 7] {
+            send_l1t3_frame(&mut state, now, frame_number);
+        }
+        let kf = make_l1t3_keyframe(17, 8);
+        let ext = state.handle_packet(&kf.borrow(), now).unwrap();
+        assert!(!state.dispatch_packet(&kf.borrow(), ext, now).is_empty());
+        assert!(!state.needs_keyframe());
+
+        // Frame 4 is on the chain, but the keyframe restarted the receiver's decoder.
+        assert!(!send_l1t3_frame(&mut state, now, 4));
+        assert!(!state.needs_keyframe());
+    }
+
+    #[test]
+    fn test_late_packet_is_forwarded_into_its_gap() {
+        let (mut state, now) = state_with_l1t3_receiver(1);
+        let mut outbound_seqnums = vec![];
+
+        // Frame 4 (T0) loses its second packet upstream.
+        for frame_number in 1..=3 {
+            outbound_seqnums.extend(forward_l1t3_packet(
+                &mut state,
+                now,
+                frame_number,
+                true,
+                true,
+            ));
+        }
+        let start_seqnum = forward_l1t3_packet(&mut state, now, 4, true, false).unwrap();
+        outbound_seqnums.push(start_seqnum);
+
+        // Frames 5 and 7 (T2) are dropped for the receiver, which grows its seqnum offset,
+        // and frame 6 (T1) is forwarded.
+        for frame_number in 5..=7 {
+            outbound_seqnums.extend(forward_l1t3_packet(
+                &mut state,
+                now,
+                frame_number,
+                true,
+                true,
+            ));
+        }
+
+        // The retransmission of frame 4's second packet arrives after frame 7. It is forwarded
+        // into the gap it left, right after the frame's first packet, and no keyframe is needed.
+        let late_seqnum = forward_l1t3_packet(&mut state, now, 4, false, true).unwrap();
+        assert_eq!(late_seqnum, start_seqnum + 1);
+        assert!(!outbound_seqnums.contains(&late_seqnum));
+        assert!(!state.needs_keyframe());
+    }
+
+    #[test]
+    fn test_late_chain_packet_too_old_to_forward_requests_keyframe() {
+        let (mut state, now) = state_with_l1t3_receiver(1);
+
+        // Frame 4 (T0) loses its second packet upstream. By the time its retransmission
+        // arrives, the inbound seqnums have moved on too far to tell which outbound seqnum it
+        // would have had, so it is dropped for the receiver.
+        for frame_number in 1..=3 {
+            send_l1t3_frame(&mut state, now, frame_number);
+        }
+        assert!(send_l1t3_packet(&mut state, now, 4, true, false));
+        let far_ahead = 2000;
+        let send_far_ahead = |state: &mut ScalableVideoState, frame_number: u16| {
+            let packet = make_packet(
+                far_ahead + frame_number as u64,
+                frame_number,
+                l1t3_template(frame_number),
+                true,
+                true,
+            );
+            let ext = state.handle_packet(&packet.borrow(), now).unwrap();
+            !state.dispatch_packet(&packet.borrow(), ext, now).is_empty()
+        };
+        send_far_ahead(&mut state, 5);
+        assert!(!send_l1t3_packet(&mut state, now, 4, false, true));
+        // Frame 4 is on the chain, so a keyframe is requested.
+        assert!(state.needs_keyframe());
+    }
+
+    #[test]
+    fn test_late_packet_not_in_active_target_is_not_forwarded() {
+        let (mut state, now) = state_with_l1t3_receiver(2);
+
+        // Frame 3 (T2) is lost upstream in full, and the receiver switches down to DT1 on
+        // frame 4 (T0), before the retransmission arrives.
+        for frame_number in 1..=2 {
+            send_l1t3_frame(&mut state, now, frame_number);
+        }
+        state
+            .set_decode_target_for_receiver(DEMUX_A, Some(1))
+            .unwrap();
+        assert!(send_l1t3_frame(&mut state, now, 4));
+        assert_eq!(
+            state.receivers.get(DEMUX_A).unwrap().active_decode_target,
+            Some(1)
+        );
+
+        // No part of frame 3 was forwarded, and DT1 doesn't include T2, so it is not forwarded.
+        // It isn't on the chain, so no keyframe is needed either.
+        assert!(!send_l1t3_frame(&mut state, now, 3));
+        assert!(!state.needs_keyframe());
+    }
+
+    #[test]
+    fn test_late_keyframe_packet_moves_keyframe_marker() {
+        let (mut state, now) = state_with_l1t3_receiver(1);
+
+        // Frame 4 (T0) is lost upstream in full.
+        for frame_number in [1, 2, 3, 5, 6, 7] {
+            send_l1t3_frame(&mut state, now, frame_number);
+        }
+
+        // Frame 8 is a keyframe whose first packet, the one carrying the dependency structure,
+        // is lost upstream. Its second packet is forwarded.
+        let second = make_packet(18, 8, 0, false, true);
+        let ext = state.handle_packet(&second.borrow(), now).unwrap();
+        assert!(!state.dispatch_packet(&second.borrow(), ext, now).is_empty());
+        send_l1t3_frame(&mut state, now, 9);
+
+        // The retransmission of the keyframe's first packet arrives late. It is forwarded into
+        // its gap, and moves the keyframe marker to frame 8.
+        let mut first = make_l1t3_keyframe(17, 8);
+        if let Some((descriptor, _)) = first.dependency_descriptor.as_mut() {
+            descriptor.mandatory_fields.end_of_frame = false;
+        }
+        let ext = state.handle_packet(&first.borrow(), now).unwrap();
+        assert!(!state.dispatch_packet(&first.borrow(), ext, now).is_empty());
+        assert_eq!(
+            state.receivers.get(DEMUX_A).unwrap().last_keyframe_number,
+            Some(8)
+        );
+
+        // Frame 4's retransmission then arrives. The keyframe restarted the receiver's decoder,
+        // so it is neither forwarded nor a reason to request a keyframe.
+        assert!(!send_l1t3_frame(&mut state, now, 4));
+        assert!(!state.needs_keyframe());
+    }
+
+    #[test]
+    fn test_late_keyframe_packet_not_forwarded_keeps_keyframe_marker() {
+        let (mut state, now) = state_with_l1t3_receiver(1);
+        for frame_number in 1..=7 {
+            send_l1t3_frame(&mut state, now, frame_number);
+        }
+
+        // Frame 8 is a keyframe whose first packet, the one carrying the dependency structure,
+        // is lost upstream. Its second packet is forwarded, and the inbound seqnums then move
+        // on too far to tell which outbound seqnum the first packet would have had.
+        let second = make_packet(18, 8, 0, false, true);
+        let ext = state.handle_packet(&second.borrow(), now).unwrap();
+        assert!(!state.dispatch_packet(&second.borrow(), ext, now).is_empty());
+        let far_ahead = make_packet(1000, 9, l1t3_template(9), true, true);
+        let ext = state.handle_packet(&far_ahead.borrow(), now).unwrap();
+        state.dispatch_packet(&far_ahead.borrow(), ext, now);
+
+        // The retransmission of the keyframe's first packet can't be forwarded, so the
+        // receiver's decoder didn't restart on frame 8, and the keyframe marker stays put.
+        let mut first = make_l1t3_keyframe(17, 8);
+        if let Some((descriptor, _)) = first.dependency_descriptor.as_mut() {
+            descriptor.mandatory_fields.end_of_frame = false;
+        }
+        let ext = state.handle_packet(&first.borrow(), now).unwrap();
+        assert!(state.dispatch_packet(&first.borrow(), ext, now).is_empty());
+        assert_eq!(
+            state.receivers.get(DEMUX_A).unwrap().last_keyframe_number,
+            Some(0)
+        );
+    }
+
+    // === Sender state from late packets ===
+
+    /// Dispatches the given packet, returning whether the sender asked for reallocation.
+    fn send_packet(state: &mut ScalableVideoState, now: Instant, packet: &Packet<Vec<u8>>) -> bool {
+        let ext = state.handle_packet(&packet.borrow(), now).unwrap();
+        let needs_allocation = ext.needs_allocation;
+        state.dispatch_packet(&packet.borrow(), ext, now);
+        needs_allocation
+    }
+
+    /// The first packet of an L1T3 keyframe that spans two packets: it carries the dependency
+    /// structure, but doesn't end the frame.
+    fn make_l1t3_keyframe_first_packet(seqnum: u64, frame_number: u16) -> Packet<Vec<u8>> {
+        let mut packet = make_l1t3_keyframe(seqnum, frame_number);
+        if let Some((descriptor, _)) = packet.dependency_descriptor.as_mut() {
+            descriptor.mandatory_fields.end_of_frame = false;
+        }
+        packet
+    }
+
+    /// An L1T3 delta frame packet that carries the given active decode targets bitmask.
+    fn make_l1t3_packet_with_bitmask(
+        seqnum: u64,
+        frame_number: u16,
+        start: bool,
+        end: bool,
+        bitmask: u32,
+    ) -> Packet<Vec<u8>> {
+        let mut packet = make_packet(
+            seqnum,
+            frame_number,
+            l1t3_template(frame_number),
+            start,
+            end,
+        );
+        if let Some((descriptor, _)) = packet.dependency_descriptor.as_mut() {
+            descriptor.extended_fields = Some(ExtendedDescriptorFields {
+                active_decode_targets_bitmask: ActiveDecodeTargetsBitmask::Available {
+                    bitmask,
+                    size: 3,
+                },
+                ..Default::default()
+            });
+        }
+        packet
+    }
+
+    fn sender_vla_rates(state: &ScalableVideoState) -> Vec<DataRate> {
+        state.sender.video_layer_allocation[0]
+            .temporal_layer_rates
+            .clone()
+    }
+
+    #[test]
+    fn test_late_older_keyframe_does_not_roll_back_state() {
+        let (mut state, now) = state_with_l1t3_receiver(1);
+        let current_rates = sender_vla_rates(&state);
+
+        // Keyframe 4 is lost upstream, and keyframe 8 follows with the same structure and VLA.
+        for frame_number in [1, 2, 3, 5, 6, 7] {
+            send_l1t3_frame(&mut state, now, frame_number);
+        }
+        assert!(!send_packet(&mut state, now, &make_l1t3_keyframe(17, 8)));
+        assert_eq!(state.sender.last_state_update_frame_number, Some(8));
+
+        // A receiver asks for a keyframe.
+        state.set_needs_keyframe();
+
+        // Keyframe 4's retransmission arrives late, with the VLA it was sent with, which differs
+        // significantly from the current one. It is older than keyframe 8, so it changes nothing:
+        // the VLA stays, no reallocation is needed, and the keyframe request stays pending.
+        let mut kf4 = make_l1t3_keyframe(9, 4);
+        kf4.video_layers_allocation = Some(vec![vec![SpatialLayer {
+            temporal_layer_rates: vec![
+                DataRate::from_kbps(400),
+                DataRate::from_kbps(600),
+                DataRate::from_kbps(1000),
+            ],
+            size: None,
+        }]]);
+        assert!(!send_packet(&mut state, now, &kf4));
+        assert_eq!(sender_vla_rates(&state), current_rates);
+        assert!(state.needs_keyframe());
+        assert_eq!(state.sender.last_state_update_frame_number, Some(8));
+    }
+
+    #[test]
+    fn test_late_keyframe_first_packet_after_its_later_packets_is_applied() {
+        let (mut state, now) = state_with_l1t3_receiver(1);
+        for frame_number in 1..=3 {
+            send_l1t3_frame(&mut state, now, frame_number);
+        }
+        state.set_needs_keyframe();
+
+        // Keyframe 4's first packet, the one carrying the dependency structure, is lost upstream.
+        // Its second packet and frame 5 arrive first, and carry no state.
+        send_packet(&mut state, now, &make_packet(10, 4, 0, false, true));
+        send_l1t3_frame(&mut state, now, 5);
+        assert!(state.needs_keyframe());
+        assert_eq!(state.sender.last_state_update_frame_number, Some(0));
+
+        // The retransmission of the first packet arrives after them. Nothing newer has changed the
+        // state, so it is applied: the structure answers the keyframe request.
+        send_packet(&mut state, now, &make_l1t3_keyframe_first_packet(9, 4));
+        assert!(!state.needs_keyframe());
+        assert_eq!(state.sender.last_state_update_frame_number, Some(4));
+    }
+
+    #[test]
+    fn test_late_packet_with_older_bitmask_does_not_roll_back_state() {
+        let (mut state, now) = state_with_l1t3_receiver(1);
+        for frame_number in 1..=4 {
+            send_l1t3_frame(&mut state, now, frame_number);
+        }
+
+        // Frame 5's first packet, which carries the current bitmask (all three decode targets
+        // active), is lost upstream. Its second packet arrives.
+        send_l1t3_packet(&mut state, now, 5, false, true);
+
+        // Frame 6 deactivates DT2.
+        assert!(send_packet(
+            &mut state,
+            now,
+            &make_l1t3_packet_with_bitmask(13, 6, true, true, 0b011)
+        ));
+        let deactivated = ActiveDecodeTargetsBitmask::Available {
+            bitmask: 0b011,
+            size: 3,
+        };
+        assert_eq!(state.sender.active_decode_targets_bitmask, deactivated);
+
+        // Frame 5's first packet arrives late, with the bitmask from before. It is older than
+        // frame 6, so it doesn't reactivate DT2.
+        assert!(!send_packet(
+            &mut state,
+            now,
+            &make_l1t3_packet_with_bitmask(11, 5, true, false, 0b111)
+        ));
+        assert_eq!(state.sender.active_decode_targets_bitmask, deactivated);
+        assert_eq!(state.sender.last_state_update_frame_number, Some(6));
+    }
+
+    // === Stale packets ===
+
+    /// Template ID offset of the replacement L1T3 structure in the stale packet tests. Like
+    /// WebRTC, a new structure moves the template IDs, so the old ones (0-4) become invalid.
+    const NEW_TEMPLATE_ID_OFFSET: usize = 5;
+
+    /// An L1T3 keyframe carrying `make_l1t3_structure_with_offset(template_id_offset)`.
+    fn make_l1t3_keyframe_with_offset(
+        seqnum: u64,
+        frame_number: u16,
+        template_id_offset: usize,
+    ) -> Packet<Vec<u8>> {
+        let mut kf = make_l1t3_keyframe(seqnum, frame_number);
+        if let Some((descriptor, _)) = kf.dependency_descriptor.as_mut() {
+            descriptor.mandatory_fields.frame_dependency_template_id = template_id_offset as u8;
+            if let Some(extended_fields) = descriptor.extended_fields.as_mut() {
+                extended_fields.template_dependency_structure =
+                    Some(make_l1t3_structure_with_offset(template_id_offset));
+            }
+        }
+        kf
+    }
+
+    /// Sends frames 1 to 7 of an L1T3 stream, losing frame 4, then keyframe 8 with a new
+    /// structure whose template IDs start at `NEW_TEMPLATE_ID_OFFSET`.
+    fn state_after_structure_change() -> (ScalableVideoState, Instant) {
+        let (mut state, now) = state_with_l1t3_receiver(1);
+        for frame_number in [1, 2, 3, 5, 6, 7] {
+            send_l1t3_frame(&mut state, now, frame_number);
+        }
+        let kf = make_l1t3_keyframe_with_offset(17, 8, NEW_TEMPLATE_ID_OFFSET);
+        send_packet(&mut state, now, &kf);
+        (state, now)
+    }
+
+    #[test]
+    fn test_keyframe_with_new_structure_is_applied() {
+        let (mut state, now) = state_after_structure_change();
+        assert_eq!(
+            state
+                .sender
+                .dependency_structure
+                .as_ref()
+                .map(|v| v.template_id_offset),
+            Some(NEW_TEMPLATE_ID_OFFSET)
+        );
+        assert!(!state.needs_keyframe());
+
+        // Frame 10 (T1, which DT1 includes) uses the new structure's template IDs, and is
+        // forwarded.
+        let template_id = l1t3_template(10) + NEW_TEMPLATE_ID_OFFSET as u8;
+        let packet = make_packet(21, 10, template_id, true, true);
+        let ext = state.handle_packet(&packet.borrow(), now).unwrap();
+        assert!(!state.dispatch_packet(&packet.borrow(), ext, now).is_empty());
+    }
+
+    #[test]
+    fn test_late_packet_with_old_template_is_stale() {
+        let (mut state, now) = state_after_structure_change();
+
+        // Frame 4's retransmission arrives after keyframe 8 replaced the structure. Its template
+        // ID is invalid in the new structure. No receiver needs it, so it is dropped as stale,
+        // without asking for a keyframe.
+        let late = make_packet(9, 4, l1t3_template(4), true, true);
+        assert_eq!(
+            state.handle_packet(&late.borrow(), now).unwrap_err(),
+            StalePacket
+        );
+        assert!(!state.needs_keyframe());
+    }
+
+    #[test]
+    fn test_new_packet_with_invalid_template_requests_keyframe() {
+        let (mut state, now) = state_after_structure_change();
+
+        // Frame 9 arrives in order, but with a template ID from the old structure, which is
+        // invalid in the new one. It isn't stale, so it requests a keyframe.
+        let packet = make_packet(19, 9, l1t3_template(9), true, true);
+        assert_eq!(
+            state.handle_packet(&packet.borrow(), now).unwrap_err(),
+            InvalidTemplateId
+        );
+        assert!(state.needs_keyframe());
+    }
+
+    #[test]
+    fn test_late_packet_from_before_keyframe_is_not_forwarded() {
+        let (mut state, now) = state_with_l1t3_receiver(1);
+
+        // Frame 2 (T1) loses its second packet upstream, and a keyframe follows.
+        send_l1t3_frame(&mut state, now, 1);
+        assert!(send_l1t3_packet(&mut state, now, 2, true, false));
+        send_l1t3_frame(&mut state, now, 3);
+        let kf = make_l1t3_keyframe(9, 4);
+        let ext = state.handle_packet(&kf.borrow(), now).unwrap();
+        assert!(!state.dispatch_packet(&kf.borrow(), ext, now).is_empty());
+
+        assert!(!send_l1t3_packet(&mut state, now, 2, false, true));
+        assert!(!state.needs_keyframe());
+    }
+
     #[test]
     fn test_receiver_added_mid_stream_gets_reorder_headroom() {
         let now = Instant::now();
@@ -2295,118 +2980,6 @@ mod tests {
                 height: 360
             }
         );
-    }
-
-    // === Chain integrity ===
-
-    /// Establishes the chain-break structure with DT0 active and no pending switch.
-    fn state_with_chain_break_structure() -> (ScalableVideoState, Instant) {
-        let now = Instant::now();
-        let mut state = ScalableVideoState::default();
-        state.add_receiver(DEMUX_A, now);
-
-        let kf = make_keyframe_packet_3dt(1, 0, make_3dt_chain_break_structure());
-        let ext = state.handle_packet(&kf.borrow(), now).unwrap();
-        state
-            .set_decode_target_for_receiver(DEMUX_A, Some(0))
-            .unwrap();
-        state.dispatch_packet(&kf.borrow(), ext, now);
-
-        assert_eq!(
-            state.receivers.get(DEMUX_A).unwrap().active_decode_target,
-            Some(0)
-        );
-        assert!(!state.needs_keyframe());
-
-        (state, now)
-    }
-
-    #[test]
-    fn test_chain_broken_downshifts_immediately_to_intact_target() {
-        let (mut state, now) = state_with_chain_break_structure();
-
-        // Arm a switch to DT2. Frame 5 uses template 1, which is a switch point for DT2 but
-        // gives its chain frame delta 1 -- and frame 4 never arrives. DT1's chain stays
-        // intact, so the receiver must land on DT1 on this very packet rather than waiting
-        // for another switch point.
-        state
-            .set_decode_target_for_receiver(DEMUX_A, Some(2))
-            .unwrap();
-        let frame5 = make_packet(2, 5, 1, true, true);
-        let ext = state.handle_packet(&frame5.borrow(), now).unwrap();
-        state.dispatch_packet(&frame5.borrow(), ext, now);
-
-        let receiver = state.receivers.get(DEMUX_A).unwrap();
-        assert_eq!(receiver.active_decode_target, Some(1));
-        assert_eq!(receiver.switch_decode_target, None);
-        assert!(!state.needs_keyframe());
-    }
-
-    #[test]
-    fn test_chain_broken_with_no_intact_target_suppresses_and_requests_keyframe() {
-        let (mut state, now) = state_with_chain_break_structure();
-
-        // Arm a switch to DT1. Frame 5 uses template 2, where every chain has frame delta 1,
-        // so once the switch commits nothing is left intact at any target.
-        state
-            .set_decode_target_for_receiver(DEMUX_A, Some(1))
-            .unwrap();
-        let frame5 = make_packet(2, 5, 2, true, true);
-        let ext = state.handle_packet(&frame5.borrow(), now).unwrap();
-        let forwarded = state.dispatch_packet(&frame5.borrow(), ext, now);
-
-        // Forwarding is suppressed and the sender is asked for a keyframe on this same
-        // packet, rather than the receiver being pinned to a broken chain.
-        assert!(forwarded.is_empty());
-        assert!(state.needs_keyframe());
-
-        let receiver = state.receivers.get(DEMUX_A).unwrap();
-        assert_eq!(receiver.active_decode_target, None);
-        assert_eq!(receiver.switch_decode_target, None);
-        assert_eq!(
-            receiver.active_decode_target_bitmask,
-            ActiveDecodeTargetsBitmask::Uninitialized
-        );
-    }
-
-    /// When the highest-layer chain breaks but an intermediate layer chain is intact,
-    /// the receiver downgrades to the intermediate layer rather than all the way to the
-    /// base layer, so needs_keyframe is NOT set.
-    #[test]
-    fn test_downgrade_to_intermediate_layer() {
-        let mut state = ScalableVideoState::default();
-        state.add_receiver(DEMUX_A, Instant::now());
-        let now = Instant::now();
-
-        // Keyframe establishes 3-DT structure. Arm the receiver for DT0 before
-        // dispatching the keyframe so dispatching it completes the initial switch
-        // (see note in test_dispatch_packet_required_dti_forwarded).
-        let kf = make_keyframe_packet_3dt(1, 0, make_3dt_chain_structure());
-        let ext = state.handle_packet(&kf.borrow(), now).unwrap();
-        state
-            .set_decode_target_for_receiver(DEMUX_A, Some(0))
-            .unwrap();
-        state.dispatch_packet(&kf.borrow(), ext, now);
-        assert!(!state.needs_keyframe());
-
-        // Schedule a switch to DT2.
-        state
-            .set_decode_target_for_receiver(DEMUX_A, Some(2))
-            .unwrap();
-
-        // Template-0 has DTI[2]=Switch; dispatching it completes the switch to DT2.
-        let trigger = make_packet(2, 1, 0, true, true);
-        let ext = state.handle_packet(&trigger.borrow(), now).unwrap();
-        state.dispatch_packet(&trigger.borrow(), ext, now);
-
-        // Frame 5 uses template 1, which has chain delta=1 for DT2 → references frame 4
-        // (never received, so incomplete). DT1 chain delta=0 → always intact.
-        // try_downgrade selects DT1, not DT0, so is_switching_to(BASE_LAYER) is false.
-        let frame5 = make_packet(3, 5, 1, true, true);
-        let ext = state.handle_packet(&frame5.borrow(), now).unwrap();
-        state.dispatch_packet(&frame5.borrow(), ext, now);
-
-        assert!(!state.needs_keyframe());
     }
 
     // === NotPresent DTI ===
@@ -2720,7 +3293,7 @@ mod tests {
         };
         let payload = vec![0u8; payload_size];
         Packet::with_dependency_descriptor(
-            VP8_PAYLOAD_TYPE,
+            VP9_PAYLOAD_TYPE,
             seqnum,
             0,
             0x12345678,
@@ -3269,21 +3842,76 @@ mod tests {
         assert_eq!(frame_number_sent_to(&sent, DEMUX_B), Some(10 + MAX_JUMP));
     }
 
-    /// `dispatch_packet` never hands `rewrite_packet` a frame older than the last one sent, so
-    /// this sets up that state directly. The packet must be rejected without touching the
-    /// offset rather than underflowing the gap computation.
+    /// Forwards the start of frame 1 to `DEMUX_A` on DT1 of the 2-DT structure, loses the end
+    /// of it, and moves the sender on to `next_frame_number`, which is forwarded. Then the lost
+    /// packet arrives late. Returns the frame number the receiver got for it, if any, after
+    /// checking that forwarding carries on with the following frame.
+    fn late_frame_number_after(next_frame_number: u16) -> Option<u16> {
+        let mut fixture = FrameNumberFixture::new(&[DEMUX_A]);
+        let kf = make_keyframe_packet_2dt(fixture.next_seqnum(), 0, make_2dt_structure());
+        fixture.send_keyframe(kf, &[(DEMUX_A, 1)]);
+        let start = make_packet(fixture.next_seqnum(), 1, 1, true, false);
+        assert_eq!(frame_number_sent_to(&fixture.send(start), DEMUX_A), Some(1));
+        let lost_seqnum = fixture.next_seqnum();
+
+        fixture.skip(1, next_frame_number);
+        let next = make_packet(fixture.next_seqnum(), next_frame_number, 1, true, true);
+        assert!(frame_number_sent_to(&fixture.send(next), DEMUX_A).is_some());
+
+        let late = make_packet(lost_seqnum, 1, 1, false, true);
+        let late_sent = frame_number_sent_to(&fixture.send(late), DEMUX_A);
+
+        let following = make_packet(fixture.next_seqnum(), next_frame_number + 1, 1, true, true);
+        assert!(frame_number_sent_to(&fixture.send(following), DEMUX_A).is_some());
+        late_sent
+    }
+
     #[test]
-    fn test_rewrite_rejects_frame_older_than_last_sent() {
+    fn test_late_packet_keeps_frame_number() {
+        assert_eq!(late_frame_number_after(2), Some(1));
+    }
+
+    /// A gap shrunk after the late packet's frame changed the offset, so the packet can't be
+    /// given the frame number its frame was sent with. The gap stays below half the frame
+    /// number space, so that the sender still expands the late frame number backwards.
+    #[test]
+    fn test_late_packet_from_before_shrunk_gap_is_dropped() {
+        assert_eq!(late_frame_number_after(1 + MAX_JUMP + 0x800), None);
+    }
+
+    /// A late packet of a frame older than the last one sent is renumbered with the current
+    /// offset, without moving the offset or the last frame sent back.
+    #[test]
+    fn test_rewrite_late_frame_keeps_offset() {
         let mut receiver = super::ScalableVideoReceiver::new(DEMUX_A, 0, Instant::now());
         receiver.last_sent_frame_number = Some(10);
         receiver.frame_offset = 3;
 
         let packet = make_delta_packet(1, 5);
+        let rewritten = receiver
+            .rewrite_packet(&packet.borrow(), 1, 5, true)
+            .unwrap();
+        assert_eq!(outgoing_frame_number(&rewritten), 2);
+        assert_eq!(receiver.frame_offset, 3);
+        assert_eq!(receiver.last_sent_frame_number, Some(10));
+    }
+
+    /// A gap may have been shrunk since a frame `MAX_FRAME_NUMBER_JUMP` or more behind the last
+    /// one sent, so its outgoing frame number is unknown. `late_packet_outbound_seqnum` keeps
+    /// such packets away from `rewrite_packet`, which rejects them without touching the offset.
+    #[test]
+    fn test_rewrite_rejects_frame_max_jump_behind_last_sent() {
+        let mut receiver = super::ScalableVideoReceiver::new(DEMUX_A, 0, Instant::now());
+        let last_sent = 10 + super::MAX_FRAME_NUMBER_JUMP;
+        receiver.last_sent_frame_number = Some(last_sent);
+        receiver.frame_offset = 3;
+
+        let packet = make_delta_packet(1, 10);
         assert!(matches!(
-            receiver.rewrite_packet(&packet.borrow(), 5, true),
+            receiver.rewrite_packet(&packet.borrow(), 1, 10, true),
             Err(InconsistentState)
         ));
         assert_eq!(receiver.frame_offset, 3);
-        assert_eq!(receiver.last_sent_frame_number, Some(10));
+        assert_eq!(receiver.last_sent_frame_number, Some(last_sent));
     }
 }
