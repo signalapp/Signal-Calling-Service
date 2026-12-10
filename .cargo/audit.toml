@@ -10,4 +10,8 @@ ignore = [
     "RUSTSEC-2026-0173",
     # Ignore advisory that pin-utils is unmaintained
     "RUSTSEC-2026-0441",
+    # Ignore advisory that humantime is unmaintained
+    "RUSTSEC-2026-0542",
+    # Ignore advisory that chrono is unmaintained
+    "RUSTSEC-2026-0543",
 ]
