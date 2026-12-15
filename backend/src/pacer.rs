@@ -24,7 +24,7 @@ pub struct Config {
     pub padding_ssrc: Option<rtp::Ssrc>,
 }
 
-type Queue = VecDeque<rtp::Packet<Vec<u8>>>;
+type Queue = VecDeque<rtp::EncryptedPacket<Vec<u8>>>;
 
 /// The maximum debt level, in terms of time, capped when sending packets.
 /// Use same value as WebRTC.
@@ -194,9 +194,9 @@ impl Pacer {
 
     pub fn enqueue(
         &mut self,
-        media: rtp::Packet<Vec<u8>>,
+        media: rtp::EncryptedPacket<Vec<u8>>,
         now: Instant,
-    ) -> (Option<rtp::Packet<Vec<u8>>>, Option<Instant>) {
+    ) -> (Option<rtp::EncryptedPacket<Vec<u8>>>, Option<Instant>) {
         let next_media_send_time = self.calculate_next_media_send_time(now);
         let was_empty = self.queue_is_empty();
         if was_empty && Self::past_send_time(next_media_send_time, now) {
@@ -220,7 +220,7 @@ impl Pacer {
         }
     }
 
-    pub fn force_enqueue(&mut self, media: rtp::Packet<Vec<u8>>) {
+    pub fn force_enqueue(&mut self, media: rtp::EncryptedPacket<Vec<u8>>) {
         self.queued_size += media.size();
         match media.is_rtx() {
             false => self.video_queue.push_back(media),
@@ -259,7 +259,7 @@ impl Pacer {
         queue: &mut Queue,
         queued_size: &mut DataSize,
         now: Instant,
-    ) -> Option<rtp::Packet<Vec<u8>>> {
+    ) -> Option<rtp::EncryptedPacket<Vec<u8>>> {
         while let Some(media) = queue.pop_front() {
             *queued_size = queued_size.saturating_sub(media.size());
             if media.is_past_deadline(now) {
@@ -271,18 +271,18 @@ impl Pacer {
         None
     }
 
-    fn pop_rtx(&mut self, now: Instant) -> Option<rtp::Packet<Vec<u8>>> {
+    fn pop_rtx(&mut self, now: Instant) -> Option<rtp::EncryptedPacket<Vec<u8>>> {
         Self::pop_queue(&mut self.rtx_queue, &mut self.queued_size, now)
     }
-    fn pop_video(&mut self, now: Instant) -> Option<rtp::Packet<Vec<u8>>> {
+    fn pop_video(&mut self, now: Instant) -> Option<rtp::EncryptedPacket<Vec<u8>>> {
         Self::pop_queue(&mut self.video_queue, &mut self.queued_size, now)
     }
 
     pub fn dequeue(
         &mut self,
-        generate_padding: impl FnOnce(rtp::Ssrc) -> Option<rtp::Packet<Vec<u8>>>,
+        generate_padding: impl FnOnce(rtp::Ssrc) -> Option<rtp::EncryptedPacket<Vec<u8>>>,
         now: Instant,
-    ) -> (Option<rtp::Packet<Vec<u8>>>, Option<Instant>) {
+    ) -> (Option<rtp::EncryptedPacket<Vec<u8>>>, Option<Instant>) {
         let was_empty = self.queue_is_empty();
         if !was_empty {
             // Maybe send media
@@ -426,7 +426,7 @@ mod tests {
         fn dequeue_until(
             &mut self,
             deadline_ms: u64,
-            padding: &rtp::Packet<Vec<u8>>,
+            padding: &rtp::EncryptedPacket<Vec<u8>>,
             media_sent_times_ms: &mut Vec<(rtp::FullSequenceNumber, u64)>,
             padding_sent_times_ms: &mut Vec<u64>,
         ) {
@@ -452,8 +452,8 @@ mod tests {
         fn send(
             &mut self,
             send_times_ms: &[(rtp::FullSequenceNumber, u64)],
-            media: &rtp::Packet<Vec<u8>>,
-            padding: &rtp::Packet<Vec<u8>>,
+            media: &rtp::EncryptedPacket<Vec<u8>>,
+            padding: &rtp::EncryptedPacket<Vec<u8>>,
         ) -> (Vec<(rtp::FullSequenceNumber, u64)>, Vec<u64>) {
             let mut media_sent_times_ms = Vec::new();
             let mut padding_sent_times_ms = Vec::new();
@@ -491,7 +491,7 @@ mod tests {
             let ssrc = 10_000;
             let tcc_seqnum = 1;
             let payload = &[0u8; 1214];
-            rtp::Packet::with_empty_tag(
+            rtp::EncryptedPacket::with_empty_tag(
                 pt,
                 seqnum,
                 timestamp,
@@ -509,7 +509,7 @@ mod tests {
             let ssrc = padding_ssrc;
             let tcc_seqnum = 2;
             let payload = &[0u8; 1214];
-            rtp::Packet::with_empty_tag(
+            rtp::EncryptedPacket::with_empty_tag(
                 pt,
                 seqnum,
                 timestamp,

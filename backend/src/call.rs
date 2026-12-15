@@ -443,7 +443,7 @@ pub enum Error {
 
 /// Represents an RTP packet that should be sent to a particular client
 /// of the call, identified by DemuxId.
-pub type RtpToSend = (DemuxId, rtp::Packet<Vec<u8>>);
+pub type RtpToSend = (DemuxId, rtp::UnencryptedPacket<Vec<u8>>);
 /// Represents a KeyFrameRequest that should be sent to a particular client
 /// of the call, identified by DemuxId.
 type KeyFrameRequestToSend = (DemuxId, rtp::KeyFrameRequest);
@@ -653,7 +653,7 @@ impl Call {
     pub fn handle_rtp(
         &self,
         sender_demux_id: DemuxId,
-        incoming_rtp: rtp::Packet<&mut [u8]>,
+        incoming_rtp: rtp::UnencryptedPacket<&mut [u8]>,
         now: Instant,
     ) -> Result<Vec<RtpToSend>, Error> {
         self.inner
@@ -1398,7 +1398,7 @@ impl CallInner {
     fn handle_rtp(
         &mut self,
         sender_demux_id: DemuxId,
-        incoming_rtp: rtp::Packet<&mut [u8]>,
+        incoming_rtp: rtp::UnencryptedPacket<&mut [u8]>,
         call_info: &CallInfo,
         now: Instant,
     ) -> Result<Vec<RtpToSend>, Error> {
@@ -1467,7 +1467,7 @@ impl CallInner {
     fn forward_vp8(
         &mut self,
         sender_demux_id: DemuxId,
-        incoming_rtp: &rtp::Packet<&[u8]>,
+        incoming_rtp: &rtp::UnencryptedPacket<&[u8]>,
     ) -> Vec<RtpToSend> {
         self.clients
             .iter_mut()
@@ -1487,7 +1487,7 @@ impl CallInner {
     fn forward_audio_rtp(
         &mut self,
         sender_demux_id: DemuxId,
-        incoming_rtp: &rtp::Packet<&[u8]>,
+        incoming_rtp: &rtp::UnencryptedPacket<&[u8]>,
     ) -> Vec<RtpToSend> {
         self.clients
             .iter_mut()
@@ -1507,7 +1507,7 @@ impl CallInner {
     fn forward_data_rtp(
         &mut self,
         sender_demux_id: DemuxId,
-        incoming_rtp: &rtp::Packet<&[u8]>,
+        incoming_rtp: &rtp::UnencryptedPacket<&[u8]>,
     ) -> Vec<RtpToSend> {
         self.clients
             .iter_mut()
@@ -1526,7 +1526,7 @@ impl CallInner {
     fn forward_svc_rtp(
         &mut self,
         sender_demux_id: DemuxId,
-        incoming_rtp: &rtp::Packet<&[u8]>,
+        incoming_rtp: &rtp::UnencryptedPacket<&[u8]>,
         now: Instant,
     ) -> Result<Vec<RtpToSend>, Error> {
         if !incoming_rtp.is_vp9() {
@@ -1706,7 +1706,7 @@ impl CallInner {
     fn handle_media_rtp(
         &mut self,
         sender_demux_id: DemuxId,
-        incoming_rtp: rtp::Packet<&mut [u8]>,
+        incoming_rtp: rtp::UnencryptedPacket<&mut [u8]>,
         now: Instant,
     ) -> Result<Vec<RtpToSend>, Error> {
         let should_forward_dtx = self.should_forward_dtx();
@@ -2451,7 +2451,7 @@ impl CallInner {
     fn encode_sfu_to_device_update(
         update: &protos::SfuToDevice,
         next_server_to_client_data_rtp_seqnum: &mut rtp::FullSequenceNumber,
-    ) -> rtp::Packet<Vec<u8>> {
+    ) -> rtp::UnencryptedPacket<Vec<u8>> {
         Self::encode_sfu_to_device_inner(
             update,
             next_server_to_client_data_rtp_seqnum,
@@ -2462,7 +2462,7 @@ impl CallInner {
     fn encode_reliable_sfu_to_device(
         update: &protos::SfuToDevice,
         next_server_to_client_data_rtp_seqnum: &mut rtp::FullSequenceNumber,
-    ) -> rtp::Packet<Vec<u8>> {
+    ) -> rtp::UnencryptedPacket<Vec<u8>> {
         Self::encode_sfu_to_device_inner(
             update,
             next_server_to_client_data_rtp_seqnum,
@@ -2474,11 +2474,11 @@ impl CallInner {
         update: &protos::SfuToDevice,
         next_server_to_client_data_rtp_seqnum: &mut rtp::FullSequenceNumber,
         payload_type: rtp::PayloadType,
-    ) -> rtp::Packet<Vec<u8>> {
+    ) -> rtp::UnencryptedPacket<Vec<u8>> {
         let seqnum: rtp::FullSequenceNumber = *next_server_to_client_data_rtp_seqnum;
         *next_server_to_client_data_rtp_seqnum += 1;
         let timestamp = seqnum as rtp::TruncatedTimestamp;
-        rtp::Packet::with_empty_tag(
+        rtp::UnencryptedPacket::with_empty_tag(
             payload_type,
             seqnum,
             timestamp,
@@ -3106,7 +3106,7 @@ impl Client {
 
     fn update_incoming_video_rate_and_resolution(
         &mut self,
-        incoming_rtp: &rtp::Packet<&[u8]>,
+        incoming_rtp: &rtp::UnencryptedPacket<&[u8]>,
         now: Instant,
     ) -> Result<bool, Error> {
         let Some((dependency_descriptor, _)) = incoming_rtp.dependency_descriptor.as_ref() else {
@@ -3232,8 +3232,8 @@ impl Client {
 
     fn forward_audio_rtp(
         &mut self,
-        incoming_rtp: &rtp::Packet<&[u8]>,
-    ) -> Option<rtp::Packet<Vec<u8>>> {
+        incoming_rtp: &rtp::UnencryptedPacket<&[u8]>,
+    ) -> Option<rtp::UnencryptedPacket<Vec<u8>>> {
         let sender_demux_id = DemuxId::from_ssrc(incoming_rtp.ssrc());
         let forwarder = self
             .audio_forwarder_by_sender_demux_id
@@ -3249,8 +3249,8 @@ impl Client {
 
     fn forward_video_rtp_vp8(
         &mut self,
-        incoming_rtp: &rtp::Packet<&[u8]>,
-    ) -> Option<rtp::Packet<Vec<u8>>> {
+        incoming_rtp: &rtp::UnencryptedPacket<&[u8]>,
+    ) -> Option<rtp::UnencryptedPacket<Vec<u8>>> {
         let sender_demux_id = DemuxId::from_ssrc(incoming_rtp.ssrc());
         let forwarder = self
             .video_forwarder_by_sender_demux_id
@@ -3268,8 +3268,8 @@ impl Client {
 
     fn forward_data_rtp(
         &mut self,
-        incoming_rtp: &rtp::Packet<&[u8]>,
-    ) -> Option<rtp::Packet<Vec<u8>>> {
+        incoming_rtp: &rtp::UnencryptedPacket<&[u8]>,
+    ) -> Option<rtp::UnencryptedPacket<Vec<u8>>> {
         let sender_demux_id = DemuxId::from_ssrc(incoming_rtp.ssrc());
         let forwarder = self
             .data_forwarder_by_sender_demux_id
@@ -3662,7 +3662,7 @@ impl Vp8SimulcastRtpForwarder {
     // don't forward the packet.
     fn forward_vp8_rtp(
         &mut self,
-        incoming_rtp: &rtp::Packet<&[u8]>,
+        incoming_rtp: &rtp::UnencryptedPacket<&[u8]>,
     ) -> Option<(rtp::Ssrc, VideoRewrittenIds)> {
         let (dependency_descriptor, _) = incoming_rtp.dependency_descriptor.as_ref()?;
         if self.switching_ssrc() == Some(incoming_rtp.ssrc())
@@ -3973,7 +3973,7 @@ mod call_tests {
         struct Incoming {
             ssrc: u32,
             index: u32,
-            rtp: rtp::Packet<Vec<u8>>,
+            rtp: rtp::UnencryptedPacket<Vec<u8>>,
             resolution: Option<PixelSize>,
         }
 
@@ -4040,8 +4040,15 @@ mod call_tests {
                 let pt = 108;
                 let seqnum = ((ssrc * 10000) + index) as u64;
                 let timestamp = (ssrc * 100000) + (index * 30000); // 30 fps at 90khz clock
-                let mut rtp =
-                    rtp::Packet::with_empty_tag(pt, seqnum, timestamp, ssrc, None, None, &[]);
+                let mut rtp = rtp::UnencryptedPacket::with_empty_tag(
+                    pt,
+                    seqnum,
+                    timestamp,
+                    ssrc,
+                    None,
+                    None,
+                    &[],
+                );
                 rtp.is_max_seqnum = true;
                 rtp.dependency_descriptor = Some((
                     dummy_dependency_descriptor(
@@ -5099,7 +5106,7 @@ mod call_tests {
         layer_id: LayerId,
         seqnum: rtp::FullSequenceNumber,
         payload: &[u8],
-    ) -> rtp::Packet<Vec<u8>> {
+    ) -> rtp::UnencryptedPacket<Vec<u8>> {
         let ssrc = layer_id.to_ssrc(sender_demux_id);
         use LayerId::*;
         let pt = match layer_id {
@@ -5111,13 +5118,15 @@ mod call_tests {
         let timestamp = seqnum as rtp::TruncatedTimestamp;
         // This only gets filled in by the Connection.
         let tcc_seqnum = None;
-        rtp::Packet::with_empty_tag(pt, seqnum, timestamp, ssrc, tcc_seqnum, None, payload)
+        rtp::UnencryptedPacket::with_empty_tag(
+            pt, seqnum, timestamp, ssrc, tcc_seqnum, None, payload,
+        )
     }
 
     fn create_data_rtp(
         sender_demux_id: DemuxId,
         seqnum: rtp::FullSequenceNumber,
-    ) -> rtp::Packet<Vec<u8>> {
+    ) -> rtp::UnencryptedPacket<Vec<u8>> {
         let layer_id = LayerId::RtpData;
         // The SFU doesn't look at it anyway
         let payload = seqnum.to_be_bytes();
@@ -5127,7 +5136,7 @@ mod call_tests {
     fn create_audio_rtp(
         sender_demux_id: DemuxId,
         seqnum: rtp::FullSequenceNumber,
-    ) -> rtp::Packet<Vec<u8>> {
+    ) -> rtp::UnencryptedPacket<Vec<u8>> {
         let layer_id = LayerId::Audio;
         // The SFU doesn't look at it anyway
         let payload = seqnum.to_be_bytes();
@@ -5180,7 +5189,7 @@ mod call_tests {
         truncated_frame_number: u16,
         seqnum: rtp::FullSequenceNumber,
         key_frame_size: Option<PixelSize>,
-    ) -> rtp::Packet<Vec<u8>> {
+    ) -> rtp::UnencryptedPacket<Vec<u8>> {
         // Simulate big video packets
         let payload = vec![0; 1200];
 
@@ -5189,7 +5198,7 @@ mod call_tests {
         let timestamp = seqnum as rtp::TruncatedTimestamp;
         let dependency_descriptor =
             create_dependency_descriptor(truncated_frame_number, key_frame_size);
-        rtp::Packet::with_dependency_descriptor(
+        rtp::UnencryptedPacket::with_dependency_descriptor(
             pt,
             seqnum,
             timestamp,
@@ -5202,7 +5211,7 @@ mod call_tests {
     fn create_server_to_client_rtps<T: AsRef<[u8]>>(
         base_seqnum: rtp::FullSequenceNumber,
         payloads: &[T],
-    ) -> Vec<rtp::Packet<Vec<u8>>> {
+    ) -> Vec<rtp::UnencryptedPacket<Vec<u8>>> {
         payloads
             .iter()
             .enumerate()
@@ -5215,12 +5224,14 @@ mod call_tests {
     fn create_server_to_client_rtp(
         seqnum: rtp::FullSequenceNumber,
         payload: &[u8],
-    ) -> rtp::Packet<Vec<u8>> {
+    ) -> rtp::UnencryptedPacket<Vec<u8>> {
         let ssrc = CLIENT_SERVER_DATA_SSRC;
         let pt = CLIENT_SERVER_DATA_PAYLOAD_TYPE;
         let tcc_seqnum = None;
         let timestamp = seqnum as rtp::TruncatedTimestamp;
-        rtp::Packet::with_empty_tag(pt, seqnum, timestamp, ssrc, tcc_seqnum, None, payload)
+        rtp::UnencryptedPacket::with_empty_tag(
+            pt, seqnum, timestamp, ssrc, tcc_seqnum, None, payload,
+        )
     }
 
     fn ack_all_mrp(call: &mut Call) {
@@ -5249,12 +5260,14 @@ mod call_tests {
     fn create_reliable_server_to_client_rtp(
         seqnum: rtp::FullSequenceNumber,
         payload: &[u8],
-    ) -> rtp::Packet<Vec<u8>> {
+    ) -> rtp::UnencryptedPacket<Vec<u8>> {
         let ssrc = CLIENT_SERVER_DATA_SSRC;
         let pt = CLIENT_SERVER_DATA_PAYLOAD_TYPE;
         let tcc_seqnum = None;
         let timestamp = seqnum as rtp::TruncatedTimestamp;
-        rtp::Packet::with_empty_tag(pt, seqnum, timestamp, ssrc, tcc_seqnum, None, payload)
+        rtp::UnencryptedPacket::with_empty_tag(
+            pt, seqnum, timestamp, ssrc, tcc_seqnum, None, payload,
+        )
     }
 
     trait EncodeCollection {
@@ -5268,8 +5281,8 @@ mod call_tests {
     }
 
     fn to_rtp_to_send(
-        payloads: Vec<(DemuxId, Vec<rtp::Packet<Vec<u8>>>)>,
-    ) -> Vec<(DemuxId, rtp::Packet<Vec<u8>>)> {
+        payloads: Vec<(DemuxId, Vec<rtp::UnencryptedPacket<Vec<u8>>>)>,
+    ) -> Vec<(DemuxId, rtp::UnencryptedPacket<Vec<u8>>)> {
         payloads
             .into_iter()
             .flat_map(|(demux_id, payloads)| payloads.into_iter().map(move |pkt| (demux_id, pkt)))
@@ -5427,7 +5440,7 @@ mod call_tests {
     fn create_resolution_request_rtp(
         demux_id_without_shifting: u32,
         height: u16,
-    ) -> rtp::Packet<Vec<u8>> {
+    ) -> rtp::UnencryptedPacket<Vec<u8>> {
         use protos::device_to_sfu::video_request_message::VideoRequest;
         let request = VideoRequest {
             height: Some(height as u32),
@@ -5452,7 +5465,7 @@ mod call_tests {
         demux_id_without_shifting: u32,
         request_height: u16,
         active_speaker_height: u16,
-    ) -> rtp::Packet<Vec<u8>> {
+    ) -> rtp::UnencryptedPacket<Vec<u8>> {
         let request = protos::device_to_sfu::video_request_message::VideoRequest {
             height: Some(request_height as u32),
             demux_id: Some(demux_id_from_unshifted(demux_id_without_shifting).as_u32()),
@@ -5473,7 +5486,9 @@ mod call_tests {
         )
     }
 
-    fn create_max_receive_rate_request(max_receive_rate: DataRate) -> rtp::Packet<Vec<u8>> {
+    fn create_max_receive_rate_request(
+        max_receive_rate: DataRate,
+    ) -> rtp::UnencryptedPacket<Vec<u8>> {
         create_server_to_client_rtp(
             1,
             protos::DeviceToSfu {
@@ -5488,7 +5503,7 @@ mod call_tests {
         )
     }
 
-    fn create_leave_rtp() -> rtp::Packet<Vec<u8>> {
+    fn create_leave_rtp() -> rtp::UnencryptedPacket<Vec<u8>> {
         create_server_to_client_rtp(
             1,
             protos::DeviceToSfu {
@@ -5500,7 +5515,7 @@ mod call_tests {
         )
     }
 
-    fn create_raise_hand_rtp() -> rtp::Packet<Vec<u8>> {
+    fn create_raise_hand_rtp() -> rtp::UnencryptedPacket<Vec<u8>> {
         create_server_to_client_rtp(
             1,
             protos::DeviceToSfu {

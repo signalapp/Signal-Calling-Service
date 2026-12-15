@@ -344,7 +344,7 @@ impl Receivers {
 
     fn dispatch_packet(
         &mut self,
-        inbound_rtp: &rtp::Packet<&[u8]>,
+        inbound_rtp: &rtp::UnencryptedPacket<&[u8]>,
         ext_info: ExtendedPacketInfo,
         sender: &ScalableVideoSender,
         now: Instant,
@@ -399,13 +399,16 @@ impl ScalableVideoState {
 
     /// Enqueues a packet in the internal packet buffer. If this method yields a packet, that
     /// packet should be submitted to [`ScalableVideoState::handle_packet`].
-    pub fn enqueue_packet(&mut self, packet: &rtp::Packet<&[u8]>) -> Option<rtp::Packet<Vec<u8>>> {
+    pub fn enqueue_packet(
+        &mut self,
+        packet: &rtp::UnencryptedPacket<&[u8]>,
+    ) -> Option<rtp::UnencryptedPacket<Vec<u8>>> {
         self.packet_buffer.push_packet_and_yield(packet)
     }
 
     pub fn update_incoming_rate(
         &mut self,
-        incoming_rtp: &rtp::Packet<&[u8]>,
+        incoming_rtp: &rtp::UnencryptedPacket<&[u8]>,
         now: Instant,
     ) -> Result<(), ScalableVideoError> {
         self.sender.update_rate_tracker(incoming_rtp, now)
@@ -508,7 +511,7 @@ impl ScalableVideoState {
     /// this method.
     pub fn handle_packet(
         &mut self,
-        inbound_rtp: &rtp::Packet<&[u8]>,
+        inbound_rtp: &rtp::UnencryptedPacket<&[u8]>,
         _now: Instant,
     ) -> Result<ExtendedPacketInfo, ScalableVideoError> {
         let size = inbound_rtp.size();
@@ -552,7 +555,7 @@ impl ScalableVideoState {
 
     pub fn dispatch_packet(
         &mut self,
-        inbound_rtp: &rtp::Packet<&[u8]>,
+        inbound_rtp: &rtp::UnencryptedPacket<&[u8]>,
         ext_info: ExtendedPacketInfo,
         now: Instant,
     ) -> Vec<RtpToSend> {
@@ -614,7 +617,7 @@ impl ScalableVideoReceiver {
     }
 
     #[inline]
-    fn on_sent(&mut self, outbound_rtp: &rtp::Packet<Vec<u8>>, now: Instant) {
+    fn on_sent(&mut self, outbound_rtp: &rtp::UnencryptedPacket<Vec<u8>>, now: Instant) {
         self.stats.inc_sent();
         let size = outbound_rtp.size();
         self.send_rate.push(size, now);
@@ -696,7 +699,7 @@ impl ScalableVideoReceiver {
         active_target: Option<DecodeTarget>,
         switch_target: DecodeTarget,
         dependency_structure: &TemplateDependencyStructure,
-        inbound_rtp: &rtp::Packet<&[u8]>,
+        inbound_rtp: &rtp::UnencryptedPacket<&[u8]>,
     ) -> Result<Option<bool>, ScalableVideoError> {
         let is_keyframe = inbound_rtp
             .dependency_descriptor
@@ -819,7 +822,7 @@ impl ScalableVideoReceiver {
     /// of a frame on the chain protecting the active decode target can no longer be forwarded.
     fn dispatch_packet(
         &mut self,
-        inbound_rtp: &rtp::Packet<&[u8]>,
+        inbound_rtp: &rtp::UnencryptedPacket<&[u8]>,
         ext_info: &ExtendedPacketInfo,
         sender: &ScalableVideoSender,
         now: Instant,
@@ -843,7 +846,7 @@ impl ScalableVideoReceiver {
     /// packets of earlier frames are no longer needed.
     fn forward_packet(
         &mut self,
-        inbound_rtp: &rtp::Packet<&[u8]>,
+        inbound_rtp: &rtp::UnencryptedPacket<&[u8]>,
         frame_number: FullFrameNumber,
         seqnum: FullSequenceNumber,
         marker: bool,
@@ -866,7 +869,7 @@ impl ScalableVideoReceiver {
     /// Returns a `(forwarded: bool, needs_keyframe: bool)` tuple.
     fn dispatch_packet_inner(
         &mut self,
-        inbound_rtp: &rtp::Packet<&[u8]>,
+        inbound_rtp: &rtp::UnencryptedPacket<&[u8]>,
         ext_info: &ExtendedPacketInfo,
         sender: &ScalableVideoSender,
         now: Instant,
@@ -978,11 +981,11 @@ impl ScalableVideoReceiver {
     /// a large frame number gap is detected.
     fn rewrite_packet(
         &mut self,
-        inbound_rtp: &rtp::Packet<&[u8]>,
+        inbound_rtp: &rtp::UnencryptedPacket<&[u8]>,
         seqnum: FullSequenceNumber,
         frame_number: FullFrameNumber,
         marker: bool,
-    ) -> Result<rtp::Packet<Vec<u8>>, ScalableVideoError> {
+    ) -> Result<rtp::UnencryptedPacket<Vec<u8>>, ScalableVideoError> {
         let (mut descriptor, _) = inbound_rtp
             .dependency_descriptor
             .as_ref()
@@ -1079,7 +1082,7 @@ impl ScalableVideoSender {
 
     fn update_rate_tracker(
         &mut self,
-        incoming_rtp: &rtp::Packet<&[u8]>,
+        incoming_rtp: &rtp::UnencryptedPacket<&[u8]>,
         now: Instant,
     ) -> Result<(), ScalableVideoError> {
         self.last_packet_time = Some(now);
@@ -1128,7 +1131,7 @@ impl ScalableVideoSender {
 
     fn handle_packet(
         &mut self,
-        incoming_rtp: &rtp::Packet<&[u8]>,
+        incoming_rtp: &rtp::UnencryptedPacket<&[u8]>,
     ) -> Result<ExtendedPacketInfo, ScalableVideoError> {
         let (descriptor, _) = incoming_rtp
             .dependency_descriptor
@@ -1209,7 +1212,7 @@ impl ScalableVideoSender {
         })
     }
 
-    fn update_vla(&mut self, incoming_rtp: &rtp::Packet<&[u8]>) -> bool {
+    fn update_vla(&mut self, incoming_rtp: &rtp::UnencryptedPacket<&[u8]>) -> bool {
         let Some(vla) = incoming_rtp
             .video_layers_allocation
             .as_ref()
@@ -1392,9 +1395,9 @@ mod tests {
     use crate::{
         rtp::{
             ActiveDecodeTargetsBitmask, DependencyDescriptor, Dti, ExtendedDescriptorFields,
-            Fdiffs, Layer, MandatoryDescriptorFields, Packet, Resolution, RtpStreamAllocation,
+            Fdiffs, Layer, MandatoryDescriptorFields, Resolution, RtpStreamAllocation,
             SpatialLayer, Template, TemplateDependencyStructure, TemplateDependencyStructureFields,
-            VP9_PAYLOAD_TYPE,
+            UnencryptedPacket, VP9_PAYLOAD_TYPE,
         },
         svc::{
             DecodeTargetInfo, DecodeTargetInfoList, SENDER_PAUSE_TIMEOUT,
@@ -1468,7 +1471,7 @@ mod tests {
         frame_number: u16,
         structure: TemplateDependencyStructure,
         vla: Option<Vec<RtpStreamAllocation>>,
-    ) -> Packet<Vec<u8>> {
+    ) -> UnencryptedPacket<Vec<u8>> {
         let descriptor = DependencyDescriptor {
             mandatory_fields: MandatoryDescriptorFields {
                 start_of_frame: true,
@@ -1485,7 +1488,7 @@ mod tests {
                 ..Default::default()
             }),
         };
-        let mut packet = Packet::with_dependency_descriptor(
+        let mut packet = UnencryptedPacket::with_dependency_descriptor(
             VP9_PAYLOAD_TYPE,
             seqnum,
             0,
@@ -1497,7 +1500,7 @@ mod tests {
         packet
     }
 
-    fn make_delta_packet(seqnum: u64, frame_number: u16) -> Packet<Vec<u8>> {
+    fn make_delta_packet(seqnum: u64, frame_number: u16) -> UnencryptedPacket<Vec<u8>> {
         let descriptor = DependencyDescriptor {
             mandatory_fields: MandatoryDescriptorFields {
                 start_of_frame: true,
@@ -1507,7 +1510,14 @@ mod tests {
             },
             extended_fields: None,
         };
-        Packet::with_dependency_descriptor(VP9_PAYLOAD_TYPE, seqnum, 0, 0x12345678, descriptor, &[])
+        UnencryptedPacket::with_dependency_descriptor(
+            VP9_PAYLOAD_TYPE,
+            seqnum,
+            0,
+            0x12345678,
+            descriptor,
+            &[],
+        )
     }
 
     fn make_vla(kbps: u64) -> Vec<RtpStreamAllocation> {
@@ -1523,7 +1533,7 @@ mod tests {
         template_id: u8,
         start: bool,
         end: bool,
-    ) -> Packet<Vec<u8>> {
+    ) -> UnencryptedPacket<Vec<u8>> {
         let descriptor = DependencyDescriptor {
             mandatory_fields: MandatoryDescriptorFields {
                 start_of_frame: start,
@@ -1533,14 +1543,21 @@ mod tests {
             },
             extended_fields: None,
         };
-        Packet::with_dependency_descriptor(VP9_PAYLOAD_TYPE, seqnum, 0, 0x12345678, descriptor, &[])
+        UnencryptedPacket::with_dependency_descriptor(
+            VP9_PAYLOAD_TYPE,
+            seqnum,
+            0,
+            0x12345678,
+            descriptor,
+            &[],
+        )
     }
 
     fn make_keyframe_packet_3dt(
         seqnum: u64,
         frame_number: u16,
         structure: TemplateDependencyStructure,
-    ) -> Packet<Vec<u8>> {
+    ) -> UnencryptedPacket<Vec<u8>> {
         let descriptor = DependencyDescriptor {
             mandatory_fields: MandatoryDescriptorFields {
                 start_of_frame: true,
@@ -1557,7 +1574,7 @@ mod tests {
                 ..Default::default()
             }),
         };
-        let mut packet = Packet::with_dependency_descriptor(
+        let mut packet = UnencryptedPacket::with_dependency_descriptor(
             VP9_PAYLOAD_TYPE,
             seqnum,
             0,
@@ -1654,7 +1671,7 @@ mod tests {
         seqnum: u64,
         frame_number: u16,
         structure: TemplateDependencyStructure,
-    ) -> Packet<Vec<u8>> {
+    ) -> UnencryptedPacket<Vec<u8>> {
         let descriptor = DependencyDescriptor {
             mandatory_fields: MandatoryDescriptorFields {
                 start_of_frame: true,
@@ -1671,7 +1688,7 @@ mod tests {
                 ..Default::default()
             }),
         };
-        let mut packet = Packet::with_dependency_descriptor(
+        let mut packet = UnencryptedPacket::with_dependency_descriptor(
             VP9_PAYLOAD_TYPE,
             seqnum,
             0,
@@ -1789,7 +1806,8 @@ mod tests {
         // A packet that fails handling still ends the pause, so the key frame needed to
         // recover can be requested.
         let later = now + SENDER_PAUSE_TIMEOUT * 2;
-        let bad = Packet::with_empty_tag(VP9_PAYLOAD_TYPE, 2, 0, 0x12345678, None, None, &[]);
+        let bad =
+            UnencryptedPacket::with_empty_tag(VP9_PAYLOAD_TYPE, 2, 0, 0x12345678, None, None, &[]);
         state.update_incoming_rate(&bad.borrow(), later).unwrap();
         assert!(state.handle_packet(&bad.borrow(), later).is_err());
         assert_eq!(state.sender.activity, SenderActivity::Resumed);
@@ -1812,7 +1830,15 @@ mod tests {
     #[test]
     fn test_handle_packet_without_dependency_descriptor_returns_error() {
         let mut state = ScalableVideoState::default();
-        let packet = Packet::with_empty_tag(VP9_PAYLOAD_TYPE, 100, 0, 0x12345678, None, None, &[]);
+        let packet = UnencryptedPacket::with_empty_tag(
+            VP9_PAYLOAD_TYPE,
+            100,
+            0,
+            0x12345678,
+            None,
+            None,
+            &[],
+        );
         assert!(matches!(
             state.handle_packet(&packet.borrow(), Instant::now()),
             Err(DependencyDescriptorNotAvailable)
@@ -2354,7 +2380,7 @@ mod tests {
     }
 
     /// Keyframe carrying `make_l1t3_structure` and a VLA with a rate for each temporal layer.
-    fn make_l1t3_keyframe(seqnum: u64, frame_number: u16) -> Packet<Vec<u8>> {
+    fn make_l1t3_keyframe(seqnum: u64, frame_number: u16) -> UnencryptedPacket<Vec<u8>> {
         let mut kf = make_keyframe_packet_3dt(seqnum, frame_number, make_l1t3_structure());
         kf.video_layers_allocation = Some(vec![vec![SpatialLayer {
             temporal_layer_rates: vec![
@@ -2677,7 +2703,11 @@ mod tests {
     // === Sender state from late packets ===
 
     /// Dispatches the given packet, returning whether the sender asked for reallocation.
-    fn send_packet(state: &mut ScalableVideoState, now: Instant, packet: &Packet<Vec<u8>>) -> bool {
+    fn send_packet(
+        state: &mut ScalableVideoState,
+        now: Instant,
+        packet: &UnencryptedPacket<Vec<u8>>,
+    ) -> bool {
         let ext = state.handle_packet(&packet.borrow(), now).unwrap();
         let needs_allocation = ext.needs_allocation;
         state.dispatch_packet(&packet.borrow(), ext, now);
@@ -2686,7 +2716,10 @@ mod tests {
 
     /// The first packet of an L1T3 keyframe that spans two packets: it carries the dependency
     /// structure, but doesn't end the frame.
-    fn make_l1t3_keyframe_first_packet(seqnum: u64, frame_number: u16) -> Packet<Vec<u8>> {
+    fn make_l1t3_keyframe_first_packet(
+        seqnum: u64,
+        frame_number: u16,
+    ) -> UnencryptedPacket<Vec<u8>> {
         let mut packet = make_l1t3_keyframe(seqnum, frame_number);
         if let Some((descriptor, _)) = packet.dependency_descriptor.as_mut() {
             descriptor.mandatory_fields.end_of_frame = false;
@@ -2701,7 +2734,7 @@ mod tests {
         start: bool,
         end: bool,
         bitmask: u32,
-    ) -> Packet<Vec<u8>> {
+    ) -> UnencryptedPacket<Vec<u8>> {
         let mut packet = make_packet(
             seqnum,
             frame_number,
@@ -2827,7 +2860,7 @@ mod tests {
         seqnum: u64,
         frame_number: u16,
         template_id_offset: usize,
-    ) -> Packet<Vec<u8>> {
+    ) -> UnencryptedPacket<Vec<u8>> {
         let mut kf = make_l1t3_keyframe(seqnum, frame_number);
         if let Some((descriptor, _)) = kf.dependency_descriptor.as_mut() {
             descriptor.mandatory_fields.frame_dependency_template_id = template_id_offset as u8;
@@ -3281,7 +3314,7 @@ mod tests {
         seqnum: u64,
         frame_number: u16,
         payload_size: usize,
-    ) -> Packet<Vec<u8>> {
+    ) -> UnencryptedPacket<Vec<u8>> {
         let descriptor = DependencyDescriptor {
             mandatory_fields: MandatoryDescriptorFields {
                 start_of_frame: true,
@@ -3292,7 +3325,7 @@ mod tests {
             extended_fields: None,
         };
         let payload = vec![0u8; payload_size];
-        Packet::with_dependency_descriptor(
+        UnencryptedPacket::with_dependency_descriptor(
             VP9_PAYLOAD_TYPE,
             seqnum,
             0,
@@ -3488,7 +3521,7 @@ mod tests {
         }
 
         /// Hands `packet` to the sender and returns the frame number each receiver got.
-        fn send(&mut self, packet: Packet<Vec<u8>>) -> Vec<(DemuxId, u16)> {
+        fn send(&mut self, packet: UnencryptedPacket<Vec<u8>>) -> Vec<(DemuxId, u16)> {
             let ext = self
                 .state
                 .handle_packet(&packet.borrow(), self.now)
@@ -3500,7 +3533,7 @@ mod tests {
         /// returns the frame number each receiver got.
         fn send_keyframe(
             &mut self,
-            packet: Packet<Vec<u8>>,
+            packet: UnencryptedPacket<Vec<u8>>,
             targets: &[(DemuxId, usize)],
         ) -> Vec<(DemuxId, u16)> {
             let ext = self
@@ -3517,7 +3550,7 @@ mod tests {
 
         fn dispatch(
             &mut self,
-            packet: Packet<Vec<u8>>,
+            packet: UnencryptedPacket<Vec<u8>>,
             ext: super::ExtendedPacketInfo,
         ) -> Vec<(DemuxId, u16)> {
             self.state
@@ -3527,7 +3560,7 @@ mod tests {
                 .collect()
         }
 
-        fn l1t1_keyframe(&mut self, frame_number: u16) -> Packet<Vec<u8>> {
+        fn l1t1_keyframe(&mut self, frame_number: u16) -> UnencryptedPacket<Vec<u8>> {
             make_keyframe_packet(
                 self.next_seqnum(),
                 frame_number,
@@ -3571,7 +3604,7 @@ mod tests {
     /// Reads the frame number from the dependency descriptor of a forwarded packet. Forwarded
     /// packets don't keep the parsed descriptor, so this walks the two-byte header extensions
     /// written by `rewrite_with_dependency_descriptor`.
-    fn outgoing_frame_number(packet: &Packet<Vec<u8>>) -> u16 {
+    fn outgoing_frame_number(packet: &UnencryptedPacket<Vec<u8>>) -> u16 {
         const DEPENDENCY_DESCRIPTOR_EXT_ID: u8 = 6;
         let serialized = packet.serialized();
         let extensions_len = 4 * u16::from_be_bytes([serialized[14], serialized[15]]) as usize;

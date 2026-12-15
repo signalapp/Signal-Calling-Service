@@ -84,7 +84,6 @@ impl HeaderExtensionsProfile {
     }
 }
 
-// pub for tests
 #[derive(Debug, Eq, PartialEq)]
 pub struct Header {
     marker: bool,
@@ -108,7 +107,6 @@ pub struct Header {
 }
 
 impl Header {
-    // pub for tests
     pub fn parse(
         packet: &[u8],
         template_dependency_structure: Option<&TemplateDependencyStructure>,
@@ -381,6 +379,87 @@ fn read_video_layers_allocation(bytes: &[u8]) -> Result<Vec<RtpStreamAllocation>
     Ok(allocations)
 }
 
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
+pub struct UnencryptedPacket<T> {
+    inner: InnerPacket<T>,
+}
+
+impl<T> std::ops::Deref for UnencryptedPacket<T> {
+    type Target = InnerPacket<T>;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<T> std::ops::DerefMut for UnencryptedPacket<T> {
+    fn deref_mut(&mut self) -> &mut InnerPacket<T> {
+        &mut self.inner
+    }
+}
+
+impl<T> UnencryptedPacket<T> {
+    #[cfg(test)]
+    pub fn into_serialized_decrypted_ok(self) -> T {
+        self.inner.serialized
+    }
+}
+
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
+pub struct EncryptedPacket<T> {
+    inner: InnerPacket<T>,
+}
+
+impl<T> std::ops::Deref for EncryptedPacket<T> {
+    type Target = InnerPacket<T>;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<T> EncryptedPacket<T> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        header: &Header,
+        seqnum_in_header: FullSequenceNumber,
+        seqnum_in_payload: Option<FullSequenceNumber>,
+        pending_retransmission: bool,
+        tcc_seqnum: Option<FullSequenceNumber>,
+        deadline: Option<Instant>,
+        padding_byte_count: u8,
+        is_max_seqnum: bool,
+        serialized: T,
+    ) -> Self {
+        Self {
+            inner: InnerPacket {
+                marker: header.marker,
+                payload_type_in_header: header.payload_type,
+                ssrc_in_header: header.ssrc,
+                seqnum_in_header,
+                seqnum_in_payload,
+                pending_retransmission,
+                timestamp: header.timestamp,
+                video_rotation: header.video_rotation,
+                audio_level: header.audio_level,
+                dependency_descriptor: header.dependency_descriptor.clone(),
+                video_layers_allocation: header.video_layers_allocation.clone(),
+                tcc_seqnum,
+                tcc_seqnum_range: header.tcc_seqnum_range.clone(),
+                payload_range_in_header: header.payload_range.clone(),
+                deadline,
+                padding_byte_count,
+                is_max_seqnum,
+                serialized,
+            },
+        }
+    }
+
+    pub fn into_serialized(self) -> T {
+        self.inner.serialized
+    }
+}
+
 // A combination of the parsed values of an RTP packet (mostly from the header)
 // along with the entire serialized packet.
 // The packet can be can be either:
@@ -391,7 +470,7 @@ fn read_video_layers_allocation(bytes: &[u8]) -> Result<Vec<RtpStreamAllocation>
 // If it's RTX, many logical values are not what appear in the header
 // and the logical seqnum is stored in the first part of the payload.
 #[derive(Debug, Clone)]
-pub struct Packet<T> {
+pub struct InnerPacket<T> {
     pub marker: bool,
     // We use these _in_header values because of how the logical values
     // and the header values differ when the packet is RTX.
@@ -414,14 +493,6 @@ pub struct Packet<T> {
     pub(super) tcc_seqnum_range: Option<Range<usize>>,
     pub(super) payload_range_in_header: Range<usize>,
 
-    // If encrypted, that means the payload is ciphertext
-    // and can't be written to, and that the SRTP auth tag is filled in.
-    // Technically the header can be written to, but that invalidates
-    // the auth tag, so that is also disallowed.
-    // If not encrypted, that means the payload is plaintext and both
-    // the payload and header can be written to.
-    pub(super) encrypted: bool,
-
     // If the packet isn't sent by the deadline, discard it
     pub(super) deadline: Option<Instant>,
 
@@ -429,7 +500,7 @@ pub struct Packet<T> {
     // If this packet is the maximum sequence number seen.
     pub is_max_seqnum: bool,
 
-    pub(super) serialized: T,
+    serialized: T,
 }
 
 // check everything except for fields which are more observations of the
@@ -437,7 +508,7 @@ pub struct Packet<T> {
 //
 // excluded fields: pending_retransmission, deadline, is_max_seqnum
 #[cfg(test)]
-impl<T: std::cmp::PartialEq> PartialEq for Packet<T> {
+impl<T: std::cmp::PartialEq> PartialEq for InnerPacket<T> {
     fn eq(&self, other: &Self) -> bool {
         self.marker == other.marker
             && self.payload_type_in_header == other.payload_type_in_header
@@ -451,49 +522,19 @@ impl<T: std::cmp::PartialEq> PartialEq for Packet<T> {
             && self.video_layers_allocation == other.video_layers_allocation
             && self.tcc_seqnum == other.tcc_seqnum
             && self.payload_range_in_header == other.payload_range_in_header
-            && self.encrypted == other.encrypted
             && self.padding_byte_count == other.padding_byte_count
             && self.serialized == other.serialized
     }
 }
 
-impl<T> Packet<T> {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        header: &Header,
-        seqnum_in_header: FullSequenceNumber,
-        seqnum_in_payload: Option<FullSequenceNumber>,
-        pending_retransmission: bool,
-        tcc_seqnum: Option<FullSequenceNumber>,
-        encrypted: bool,
-        deadline: Option<Instant>,
-        padding_byte_count: u8,
-        is_max_seqnum: bool,
-        serialized: T,
-    ) -> Self {
-        Self {
-            marker: header.marker,
-            payload_type_in_header: header.payload_type,
-            ssrc_in_header: header.ssrc,
-            seqnum_in_header,
-            seqnum_in_payload,
-            pending_retransmission,
-            timestamp: header.timestamp,
-            video_rotation: header.video_rotation,
-            audio_level: header.audio_level,
-            dependency_descriptor: header.dependency_descriptor.clone(),
-            video_layers_allocation: header.video_layers_allocation.clone(),
-            tcc_seqnum,
-            tcc_seqnum_range: header.tcc_seqnum_range.clone(),
-            payload_range_in_header: header.payload_range.clone(),
-            encrypted,
-            deadline,
-            padding_byte_count,
-            is_max_seqnum,
-            serialized,
-        }
+#[cfg(test)]
+impl<T: std::cmp::PartialEq> PartialEq for UnencryptedPacket<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner == other.inner
     }
+}
 
+impl<T> InnerPacket<T> {
     pub fn is_rtx(&self) -> bool {
         self.seqnum_in_payload.is_some()
     }
@@ -533,10 +574,6 @@ impl<T> Packet<T> {
     pub(super) fn payload_size_bytes(&self) -> usize {
         let payload_range = self.payload_range();
         payload_range.end - payload_range.start
-    }
-
-    pub fn into_serialized(self) -> T {
-        self.serialized
     }
 
     pub fn is_audio(&self) -> bool {
@@ -579,25 +616,18 @@ impl<T> Packet<T> {
     }
 }
 
-impl<T: Borrow<[u8]>> Packet<T> {
-    pub fn serialized(&self) -> &[u8] {
+impl<T: Borrow<[u8]>> InnerPacket<T> {
+    pub fn size(&self) -> DataSize {
+        DataSize::from_bytes(self.serialized.borrow().len() as u64)
+    }
+    fn serialized(&self) -> &[u8] {
         self.serialized.borrow()
     }
-
-    fn header(&self) -> &[u8] {
-        &self.serialized()[..self.payload_range().start]
-    }
-
-    pub fn payload(&self) -> &[u8] {
+    fn payload(&self) -> &[u8] {
         &self.serialized()[self.payload_range()]
     }
-
-    pub fn size(&self) -> DataSize {
-        DataSize::from_bytes(self.serialized().len() as u64)
-    }
-
-    pub fn borrow(&self) -> Packet<&[u8]> {
-        Packet {
+    fn to_owned(&self) -> InnerPacket<Vec<u8>> {
+        InnerPacket {
             marker: self.marker,
             payload_type_in_header: self.payload_type_in_header,
             ssrc_in_header: self.ssrc_in_header,
@@ -612,7 +642,29 @@ impl<T: Borrow<[u8]>> Packet<T> {
             tcc_seqnum: self.tcc_seqnum,
             tcc_seqnum_range: self.tcc_seqnum_range.clone(),
             payload_range_in_header: self.payload_range_in_header.clone(),
-            encrypted: self.encrypted,
+            deadline: self.deadline,
+            padding_byte_count: self.padding_byte_count,
+            is_max_seqnum: self.is_max_seqnum,
+
+            serialized: self.serialized.borrow().to_vec(),
+        }
+    }
+    fn borrow(&self) -> InnerPacket<&[u8]> {
+        InnerPacket {
+            marker: self.marker,
+            payload_type_in_header: self.payload_type_in_header,
+            ssrc_in_header: self.ssrc_in_header,
+            seqnum_in_header: self.seqnum_in_header,
+            seqnum_in_payload: self.seqnum_in_payload,
+            pending_retransmission: self.pending_retransmission,
+            timestamp: self.timestamp,
+            video_rotation: self.video_rotation,
+            audio_level: self.audio_level,
+            dependency_descriptor: self.dependency_descriptor.clone(),
+            video_layers_allocation: self.video_layers_allocation.clone(),
+            tcc_seqnum: self.tcc_seqnum,
+            tcc_seqnum_range: self.tcc_seqnum_range.clone(),
+            payload_range_in_header: self.payload_range_in_header.clone(),
             deadline: self.deadline,
             padding_byte_count: self.padding_byte_count,
             is_max_seqnum: self.is_max_seqnum,
@@ -620,29 +672,30 @@ impl<T: Borrow<[u8]>> Packet<T> {
             serialized: self.serialized.borrow(),
         }
     }
+}
 
-    pub fn to_owned(&self) -> Packet<Vec<u8>> {
-        Packet {
-            marker: self.marker,
-            payload_type_in_header: self.payload_type_in_header,
-            ssrc_in_header: self.ssrc_in_header,
-            seqnum_in_header: self.seqnum_in_header,
-            seqnum_in_payload: self.seqnum_in_payload,
-            pending_retransmission: self.pending_retransmission,
-            timestamp: self.timestamp,
-            video_rotation: self.video_rotation,
-            audio_level: self.audio_level,
-            dependency_descriptor: self.dependency_descriptor.clone(),
-            video_layers_allocation: self.video_layers_allocation.clone(),
-            tcc_seqnum: self.tcc_seqnum,
-            tcc_seqnum_range: self.tcc_seqnum_range.clone(),
-            payload_range_in_header: self.payload_range_in_header.clone(),
-            encrypted: self.encrypted,
-            deadline: self.deadline,
-            padding_byte_count: self.padding_byte_count,
-            is_max_seqnum: self.is_max_seqnum,
+impl<T: Borrow<[u8]>> UnencryptedPacket<T> {
+    pub fn serialized(&self) -> &[u8] {
+        self.inner.serialized()
+    }
 
-            serialized: self.serialized.borrow().to_vec(),
+    fn header(&self) -> &[u8] {
+        &self.serialized()[..self.payload_range().start]
+    }
+
+    pub fn payload(&self) -> &[u8] {
+        self.inner.payload()
+    }
+
+    pub fn borrow(&self) -> UnencryptedPacket<&[u8]> {
+        UnencryptedPacket {
+            inner: self.inner.borrow(),
+        }
+    }
+
+    pub fn to_owned(&self) -> UnencryptedPacket<Vec<u8>> {
+        UnencryptedPacket {
+            inner: self.inner.to_owned(),
         }
     }
 
@@ -651,7 +704,7 @@ impl<T: Borrow<[u8]>> Packet<T> {
         new_ssrc: Ssrc,
         new_seqnum: FullSequenceNumber,
         new_timestamp: TruncatedTimestamp,
-    ) -> Packet<Vec<u8>> {
+    ) -> UnencryptedPacket<Vec<u8>> {
         let mut outgoing = self.to_owned();
         if outgoing.is_rtx() {
             // When forwarding RTX, we have to be careful to use
@@ -678,7 +731,7 @@ impl<T: Borrow<[u8]>> Packet<T> {
         seqnum: FullSequenceNumber,
         marker: bool,
         dependency_descriptor: &DependencyDescriptor,
-    ) -> Option<Packet<Vec<u8>>> {
+    ) -> Option<UnencryptedPacket<Vec<u8>>> {
         const V: u8 = VERSION << 6;
         const P: u8 = 0 << 5; // no padding
         const X: u8 = 1 << 4; // has extensions
@@ -741,85 +794,46 @@ impl<T: Borrow<[u8]>> Packet<T> {
         // Add room for the SRTP auth tag.
         buffer.resize(buffer.capacity(), 0u8);
 
-        Some(Packet {
-            marker,
-            payload_type_in_header: self.payload_type(),
-            ssrc_in_header: self.ssrc(),
-            seqnum_in_header: seqnum,
-            seqnum_in_payload: None,
-            pending_retransmission: false,
-            timestamp: self.timestamp,
-            video_rotation: self.video_rotation,
-            audio_level: None,
-            dependency_descriptor: None,
-            video_layers_allocation: None,
-            tcc_seqnum: None,
-            tcc_seqnum_range: Some(TCC_SEQNUM_RANGE),
-            payload_range_in_header: payload_range,
-            encrypted: false,
-            deadline: self.deadline,
-            padding_byte_count: 0,
-            is_max_seqnum: false,
-            serialized: buffer,
+        Some(UnencryptedPacket {
+            inner: InnerPacket {
+                marker,
+                payload_type_in_header: self.payload_type(),
+                ssrc_in_header: self.ssrc(),
+                seqnum_in_header: seqnum,
+                seqnum_in_payload: None,
+                pending_retransmission: false,
+                timestamp: self.timestamp,
+                video_rotation: self.video_rotation,
+                audio_level: None,
+                dependency_descriptor: None,
+                video_layers_allocation: None,
+                tcc_seqnum: None,
+                tcc_seqnum_range: Some(TCC_SEQNUM_RANGE),
+                payload_range_in_header: payload_range,
+                deadline: self.deadline,
+                padding_byte_count: 0,
+                is_max_seqnum: false,
+                serialized: buffer,
+            },
         })
     }
 }
 
-impl<T: BorrowMut<[u8]>> Packet<T> {
-    pub fn serialized_mut(&mut self) -> &mut [u8] {
-        assert!(
-            !self.encrypted,
-            "Can't modify the packet while it's encrypted"
-        );
-        self.serialized.borrow_mut()
+impl<T: Borrow<[u8]>> EncryptedPacket<T> {
+    #[cfg(any(test, fuzzing))]
+    pub fn payload(&self) -> &[u8] {
+        self.inner.payload()
     }
 
-    fn header_mut(&mut self) -> &mut [u8] {
-        assert!(
-            !self.encrypted,
-            "Can't modify the packet header while it's encrypted"
-        );
-        let header_end = self.payload_range().start;
-        &mut self.serialized_mut()[..header_end]
+    #[cfg(fuzzing)]
+    pub fn passthrough_pretend_decrypt(&self) -> UnencryptedPacket<Vec<u8>> {
+        UnencryptedPacket {
+            inner: self.inner.to_owned(),
+        }
     }
+}
 
-    pub fn payload_mut(&mut self) -> &mut [u8] {
-        assert!(
-            !self.encrypted,
-            "Can't modify the packet payload while it's encrypted"
-        );
-        let payload_range = self.payload_range();
-        &mut self.serialized_mut()[payload_range]
-    }
-
-    // TODO: Return a Result instead
-    // pub for tests
-    pub fn decrypt_in_place(&mut self, key: &Key, salt: &Salt) -> Option<()> {
-        assert!(self.encrypted, "Can't decrypt an unencrypted packet");
-        let (cipher, nonce, aad, ciphertext, tag) = self.prepare_for_crypto(key, salt);
-        let tag: &[u8; SRTP_AUTH_TAG_LEN] = (&*tag)
-            .try_into()
-            .expect("tag is SRTP_AUTH_TAG_LEN by construction");
-        cipher
-            .decrypt_inout_detached((&nonce).into(), aad, ciphertext.into(), tag.into())
-            .ok()?;
-        self.encrypted = false;
-        Some(())
-    }
-
-    // TODO: Return a Result instead
-    // public for tests
-    pub fn encrypt_in_place(&mut self, key: &Key, salt: &Salt) -> Option<()> {
-        assert!(!self.encrypted, "Can't encrypt an already encrypted packet");
-        let (cipher, nonce, aad, plaintext, tag) = self.prepare_for_crypto(key, salt);
-        let computed_tag = cipher
-            .encrypt_inout_detached((&nonce).into(), aad, plaintext.into())
-            .ok()?;
-        tag.copy_from_slice(&computed_tag);
-        self.encrypted = true;
-        Some(())
-    }
-
+impl<T: BorrowMut<[u8]>> InnerPacket<T> {
     fn prepare_for_crypto(
         &mut self,
         key: &Key,
@@ -837,6 +851,82 @@ impl<T: BorrowMut<[u8]>> Packet<T> {
         (cipher, iv, header, payload, tag)
     }
 
+    fn header_mut(&mut self) -> &mut [u8] {
+        let header_end = self.payload_range().start;
+        &mut self.serialized_mut()[..header_end]
+    }
+
+    fn write_in_header(&mut self, range: Range<usize>, bytes: &[u8]) {
+        self.header_mut()[range].copy_from_slice(bytes);
+    }
+
+    fn write_in_payload(&mut self, range: Range<usize>, bytes: &[u8]) {
+        self.payload_mut()[range].copy_from_slice(bytes);
+    }
+
+    fn serialized_mut(&mut self) -> &mut [u8] {
+        self.serialized.borrow_mut()
+    }
+
+    fn payload_mut(&mut self) -> &mut [u8] {
+        let payload_range = self.payload_range();
+        &mut self.serialized_mut()[payload_range]
+    }
+
+    fn set_seqnum_in_header(&mut self, seqnum: FullSequenceNumber) {
+        self.seqnum_in_header = seqnum;
+        self.write_in_header(RTP_SEQNUM_RANGE.clone(), &(seqnum as u16).to_be_bytes());
+    }
+
+    fn set_seqnum_in_payload(&mut self, seqnum: FullSequenceNumber) {
+        // Clearing the seqnum in the payload makes us be non-RTX temporarily
+        // which is a quick and dirty way to write to the non-RTX payload.
+        self.seqnum_in_payload = None;
+        self.write_in_payload(0..2, &(seqnum as u16).to_be_bytes());
+        self.seqnum_in_payload = Some(seqnum);
+    }
+
+    fn borrow_mut(&mut self) -> InnerPacket<&mut [u8]> {
+        InnerPacket {
+            marker: self.marker,
+            payload_type_in_header: self.payload_type_in_header,
+            ssrc_in_header: self.ssrc_in_header,
+            seqnum_in_header: self.seqnum_in_header,
+            seqnum_in_payload: self.seqnum_in_payload,
+            pending_retransmission: self.pending_retransmission,
+            timestamp: self.timestamp,
+            video_rotation: self.video_rotation,
+            audio_level: self.audio_level,
+            dependency_descriptor: self.dependency_descriptor.clone(),
+            video_layers_allocation: self.video_layers_allocation.clone(),
+            tcc_seqnum: self.tcc_seqnum,
+            tcc_seqnum_range: self.tcc_seqnum_range.clone(),
+            payload_range_in_header: self.payload_range_in_header.clone(),
+            deadline: self.deadline,
+            padding_byte_count: self.padding_byte_count,
+            is_max_seqnum: self.is_max_seqnum,
+
+            serialized: self.serialized.borrow_mut(),
+        }
+    }
+}
+
+impl<T: BorrowMut<[u8]>> UnencryptedPacket<T> {
+    #[cfg(test)]
+    pub fn serialized_mut(&mut self) -> &mut [u8] {
+        self.inner.serialized_mut()
+    }
+
+    // TODO: Return a Result instead
+    pub fn encrypt(mut self, key: &Key, salt: &Salt) -> Option<EncryptedPacket<T>> {
+        let (cipher, nonce, aad, plaintext, tag) = self.prepare_for_crypto(key, salt);
+        let computed_tag = cipher
+            .encrypt_inout_detached((&nonce).into(), aad, plaintext.into())
+            .ok()?;
+        tag.copy_from_slice(&computed_tag);
+        Some(EncryptedPacket { inner: self.inner })
+    }
+
     fn set_payload_type_in_header(&mut self, pt: PayloadType) {
         self.payload_type_in_header = pt;
         self.header_mut()[RTP_PAYLOAD_TYPE_OFFSET] = ((self.marker as u8) << 7) | pt;
@@ -847,13 +937,15 @@ impl<T: BorrowMut<[u8]>> Packet<T> {
         self.write_in_header(RTP_SSRC_RANGE.clone(), &ssrc.to_be_bytes());
     }
 
-    // pub for Call tests
     pub fn set_seqnum_in_header(&mut self, seqnum: FullSequenceNumber) {
-        self.seqnum_in_header = seqnum;
-        self.write_in_header(RTP_SEQNUM_RANGE.clone(), &(seqnum as u16).to_be_bytes());
+        self.inner.set_seqnum_in_header(seqnum)
     }
 
-    // pub for Call tests
+    #[cfg(fuzzing)]
+    pub(super) fn set_seqnum_in_payload(&mut self, seqnum: FullSequenceNumber) {
+        self.inner.set_seqnum_in_payload(seqnum)
+    }
+
     pub fn set_timestamp_in_header(&mut self, timestamp: TruncatedTimestamp) {
         self.timestamp = timestamp;
         self.write_in_header(RTP_TIMESTAMP_RANGE.clone(), &timestamp.to_be_bytes());
@@ -889,45 +981,39 @@ impl<T: BorrowMut<[u8]>> Packet<T> {
         );
     }
 
-    pub(super) fn set_seqnum_in_payload(&mut self, seqnum: FullSequenceNumber) {
-        // Clearing the seqnum in the payload makes us be non-RTX temporarily
-        // which is a quick and dirty way to write to the non-RTX payload.
-        self.seqnum_in_payload = None;
-        self.write_in_payload(0..2, &(seqnum as u16).to_be_bytes());
-        self.seqnum_in_payload = Some(seqnum);
-    }
-
-    fn write_in_header(&mut self, range: Range<usize>, bytes: &[u8]) {
-        self.header_mut()[range].copy_from_slice(bytes);
-    }
-
-    fn write_in_payload(&mut self, range: Range<usize>, bytes: &[u8]) {
-        self.payload_mut()[range].copy_from_slice(bytes);
-    }
-
-    pub fn borrow_mut(&mut self) -> Packet<&mut [u8]> {
-        Packet {
-            marker: self.marker,
-            payload_type_in_header: self.payload_type_in_header,
-            ssrc_in_header: self.ssrc_in_header,
-            seqnum_in_header: self.seqnum_in_header,
-            seqnum_in_payload: self.seqnum_in_payload,
-            pending_retransmission: self.pending_retransmission,
-            timestamp: self.timestamp,
-            video_rotation: self.video_rotation,
-            audio_level: self.audio_level,
-            dependency_descriptor: self.dependency_descriptor.clone(),
-            video_layers_allocation: self.video_layers_allocation.clone(),
-            tcc_seqnum: self.tcc_seqnum,
-            tcc_seqnum_range: self.tcc_seqnum_range.clone(),
-            payload_range_in_header: self.payload_range_in_header.clone(),
-            encrypted: self.encrypted,
-            deadline: self.deadline,
-            padding_byte_count: self.padding_byte_count,
-            is_max_seqnum: self.is_max_seqnum,
-
-            serialized: self.serialized.borrow_mut(),
+    pub fn borrow_mut(&mut self) -> UnencryptedPacket<&mut [u8]> {
+        UnencryptedPacket {
+            inner: self.inner.borrow_mut(),
         }
+    }
+}
+
+impl<T: BorrowMut<[u8]>> EncryptedPacket<T> {
+    // TODO: Return a Result instead
+    pub fn decrypt(mut self, key: &Key, salt: &Salt) -> Option<UnencryptedPacket<T>> {
+        let (cipher, nonce, aad, ciphertext, tag) = self.inner.prepare_for_crypto(key, salt);
+        let tag: &[u8; SRTP_AUTH_TAG_LEN] = (&*tag)
+            .try_into()
+            .expect("tag is SRTP_AUTH_TAG_LEN by construction");
+        cipher
+            .decrypt_inout_detached((&nonce).into(), aad, ciphertext.into(), tag.into())
+            .ok()?;
+        Some(UnencryptedPacket { inner: self.inner })
+    }
+
+    #[cfg(test)]
+    pub fn serialized_mut(&mut self) -> &mut [u8] {
+        self.inner.serialized.borrow_mut()
+    }
+
+    #[cfg(test)]
+    pub fn set_seqnum_in_header(&mut self, seqnum: FullSequenceNumber) {
+        self.inner.set_seqnum_in_header(seqnum)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_seqnum_in_payload(&mut self, seqnum: FullSequenceNumber) {
+        self.inner.set_seqnum_in_payload(seqnum)
     }
 }
 
@@ -974,7 +1060,7 @@ pub fn write_dependency_descriptor(
     }
 }
 
-impl Packet<Vec<u8>> {
+impl UnencryptedPacket<Vec<u8>> {
     /// Writes a valid RTP packet with the given parameters.
     ///
     /// The packet will not have extra padding, and the CSRC count will be zero.
@@ -1060,30 +1146,31 @@ impl Packet<Vec<u8>> {
             payload,
         );
         Self {
-            marker,
-            payload_type_in_header: pt,
-            ssrc_in_header: ssrc,
-            seqnum_in_header: seqnum,
-            seqnum_in_payload: None,
-            pending_retransmission: false,
-            timestamp,
-            video_rotation: None,
-            audio_level: None,
-            dependency_descriptor: None,
-            video_layers_allocation: None,
-            tcc_seqnum,
-            // This only matters for tests.
-            tcc_seqnum_range: if tcc_seqnum.is_some() {
-                Some(17..19)
-            } else {
-                None
+            inner: InnerPacket {
+                marker,
+                payload_type_in_header: pt,
+                ssrc_in_header: ssrc,
+                seqnum_in_header: seqnum,
+                seqnum_in_payload: None,
+                pending_retransmission: false,
+                timestamp,
+                video_rotation: None,
+                audio_level: None,
+                dependency_descriptor: None,
+                video_layers_allocation: None,
+                tcc_seqnum,
+                // This only matters for tests.
+                tcc_seqnum_range: if tcc_seqnum.is_some() {
+                    Some(17..19)
+                } else {
+                    None
+                },
+                payload_range_in_header: payload_range,
+                deadline: deadline_start.map(|deadline_start| deadline_start + PACKET_LIFETIME),
+                padding_byte_count: 0,
+                is_max_seqnum: false,
+                serialized,
             },
-            payload_range_in_header: payload_range,
-            encrypted: false,
-            deadline: deadline_start.map(|deadline_start| deadline_start + PACKET_LIFETIME),
-            padding_byte_count: 0,
-            is_max_seqnum: false,
-            serialized,
         }
     }
 
@@ -1109,29 +1196,30 @@ impl Packet<Vec<u8>> {
         );
         let dependency_descriptor_val_offset = 16 + profile.len();
         Self {
-            marker,
-            payload_type_in_header: pt,
-            ssrc_in_header: ssrc,
-            seqnum_in_header: seqnum,
-            seqnum_in_payload: None,
-            pending_retransmission: false,
-            timestamp,
-            video_rotation: None,
-            audio_level: None,
-            dependency_descriptor: Some((
-                dependency_descriptor,
-                dependency_descriptor_val_offset
-                    ..(dependency_descriptor_val_offset + extensions_len),
-            )),
-            video_layers_allocation: None,
-            tcc_seqnum: None,
-            tcc_seqnum_range: None,
-            payload_range_in_header: payload_range,
-            encrypted: false,
-            deadline: None,
-            padding_byte_count: 0,
-            is_max_seqnum: false,
-            serialized,
+            inner: InnerPacket {
+                marker,
+                payload_type_in_header: pt,
+                ssrc_in_header: ssrc,
+                seqnum_in_header: seqnum,
+                seqnum_in_payload: None,
+                pending_retransmission: false,
+                timestamp,
+                video_rotation: None,
+                audio_level: None,
+                dependency_descriptor: Some((
+                    dependency_descriptor,
+                    dependency_descriptor_val_offset
+                        ..(dependency_descriptor_val_offset + extensions_len),
+                )),
+                video_layers_allocation: None,
+                tcc_seqnum: None,
+                tcc_seqnum_range: None,
+                payload_range_in_header: payload_range,
+                deadline: None,
+                padding_byte_count: 0,
+                is_max_seqnum: false,
+                serialized,
+            },
         }
     }
 
@@ -1144,7 +1232,7 @@ impl Packet<Vec<u8>> {
         is_key_frame: bool,
         timestamp: TruncatedTimestamp,
         payload: &[u8],
-    ) -> Packet<Vec<u8>> {
+    ) -> Self {
         use crate::rtp::dependency_descriptor::*;
 
         let marker = false;
@@ -1222,29 +1310,29 @@ impl Packet<Vec<u8>> {
             };
 
         Self {
-            marker,
-            payload_type_in_header: pt,
-            ssrc_in_header: ssrc,
-            seqnum_in_header: seqnum,
-            seqnum_in_payload: None,
-            pending_retransmission: false,
-            timestamp,
-            video_rotation: None,
-            audio_level: None,
-            dependency_descriptor: None, // inaccurate, but this field won't be used
-            video_layers_allocation: None,
-            tcc_seqnum: Some(0),
-            tcc_seqnum_range: Some(tcc_seqnum_range),
-            payload_range_in_header: payload_range,
-            encrypted: false,
-            deadline: None,
-            padding_byte_count: 0,
-            is_max_seqnum: false,
-            serialized,
+            inner: InnerPacket {
+                marker,
+                payload_type_in_header: pt,
+                ssrc_in_header: ssrc,
+                seqnum_in_header: seqnum,
+                seqnum_in_payload: None,
+                pending_retransmission: false,
+                timestamp,
+                video_rotation: None,
+                audio_level: None,
+                dependency_descriptor: None, // inaccurate, but this field won't be used
+                video_layers_allocation: None,
+                tcc_seqnum: Some(0),
+                tcc_seqnum_range: Some(tcc_seqnum_range),
+                payload_range_in_header: payload_range,
+                deadline: None,
+                padding_byte_count: 0,
+                is_max_seqnum: false,
+                serialized,
+            },
         }
     }
 
-    // pub for tests
     pub fn to_rtx(&self, rtx_seqnum: FullSequenceNumber) -> Self {
         if self.is_rtx() {
             let mut rtx = self.to_owned();
@@ -1258,20 +1346,22 @@ impl Packet<Vec<u8>> {
                 &[0u8; SRTP_AUTH_TAG_LEN][..],
             )
                 .to_vec();
-            let mut rtx = Packet {
-                payload_type_in_header: to_rtx_payload_type(self.payload_type_in_header),
-                ssrc_in_header: to_rtx_ssrc(self.ssrc_in_header),
-                seqnum_in_header: rtx_seqnum,
-                seqnum_in_payload: Some(self.seqnum_in_header),
-                dependency_descriptor: self.dependency_descriptor.clone(),
-                video_layers_allocation: self.video_layers_allocation.clone(),
-                tcc_seqnum_range: self.tcc_seqnum_range.clone(),
-                payload_range_in_header: self.payload_range_in_header.start
-                    ..(self.payload_range_in_header.end + 2),
-                is_max_seqnum: self.is_max_seqnum,
-                serialized,
+            let mut rtx = Self {
+                inner: InnerPacket {
+                    payload_type_in_header: to_rtx_payload_type(self.payload_type_in_header),
+                    ssrc_in_header: to_rtx_ssrc(self.ssrc_in_header),
+                    seqnum_in_header: rtx_seqnum,
+                    seqnum_in_payload: Some(self.seqnum_in_header),
+                    dependency_descriptor: self.dependency_descriptor.clone(),
+                    video_layers_allocation: self.video_layers_allocation.clone(),
+                    tcc_seqnum_range: self.tcc_seqnum_range.clone(),
+                    payload_range_in_header: self.payload_range_in_header.start
+                        ..(self.payload_range_in_header.end + 2),
+                    is_max_seqnum: self.is_max_seqnum,
+                    serialized,
 
-                ..*self
+                    ..self.inner
+                },
             };
             // This writes the values in the serialized header, which the
             // above does not do.
@@ -1279,6 +1369,32 @@ impl Packet<Vec<u8>> {
             rtx.set_ssrc_in_header(rtx.ssrc_in_header);
             rtx.set_seqnum_in_header(rtx.seqnum_in_header);
             rtx
+        }
+    }
+}
+
+impl EncryptedPacket<Vec<u8>> {
+    #[cfg(test)]
+    pub fn with_empty_tag(
+        pt: PayloadType,
+        seqnum: FullSequenceNumber,
+        timestamp: TruncatedTimestamp,
+        ssrc: Ssrc,
+        tcc_seqnum: Option<FullSequenceNumber>,
+        deadline_start: Option<Instant>,
+        payload: &[u8],
+    ) -> Self {
+        let decrypted = UnencryptedPacket::with_empty_tag(
+            pt,
+            seqnum,
+            timestamp,
+            ssrc,
+            tcc_seqnum,
+            deadline_start,
+            payload,
+        );
+        Self {
+            inner: decrypted.inner,
         }
     }
 }
@@ -1586,7 +1702,8 @@ mod test {
             packet[RTP_PAYLOAD_TYPE_OFFSET] ^= 0b1000_0000;
         }
 
-        let mut packet = Packet::with_empty_tag(1, 2, 3, 4, None, None, &[]).into_serialized();
+        let mut packet = UnencryptedPacket::with_empty_tag(1, 2, 3, 4, None, None, &[])
+            .into_serialized_decrypted_ok();
         run_tests(&mut packet, false);
 
         // Packet types only matter in that they can't be claimed by RTCP.
@@ -1604,7 +1721,8 @@ mod test {
     #[test]
     fn test_parse_rtp_header() {
         assert_eq!(None, Header::parse(&[], None));
-        let mut packet = Packet::with_empty_tag(1, 2, 3, 4, None, None, &[]).into_serialized();
+        let mut packet = UnencryptedPacket::with_empty_tag(1, 2, 3, 4, None, None, &[])
+            .into_serialized_decrypted_ok();
         assert_eq!(
             Some(Header {
                 marker: false,
@@ -1639,8 +1757,8 @@ mod test {
 
     #[test]
     fn test_parse_rtp_header_with_seqnum() {
-        let mut packet =
-            Packet::with_empty_tag(1, 2, 3, 4, Some(0x12345678), None, &[]).into_serialized();
+        let mut packet = UnencryptedPacket::with_empty_tag(1, 2, 3, 4, Some(0x12345678), None, &[])
+            .into_serialized_decrypted_ok();
         let expected_payload_start = RTP_MIN_HEADER_LEN + RTP_EXTENSIONS_HEADER_LEN + 4;
         assert_eq!(
             Some(Header {
@@ -1678,7 +1796,7 @@ mod test {
     fn test_parse_rtp_header_with_audio() {
         fn parse_audio_level_from_packet(raw_level: u8) -> u8 {
             let extensions = write_extension(RTP_EXT_ID_AUDIO_LEVEL, [raw_level]);
-            let (packet, _) = Packet::write_serialized(
+            let (packet, _) = UnencryptedPacket::write_serialized(
                 false,
                 1,
                 2,
@@ -1713,7 +1831,7 @@ mod test {
             write_extension(RTP_EXT_ID_TCC_SEQNUM, 0x5678u16),
             write_extension(RTP_EXT_ID_AUDIO_LEVEL, [0x21u8]),
         );
-        let (packet, payload_range) = Packet::write_serialized(
+        let (packet, payload_range) = UnencryptedPacket::write_serialized(
             false,
             1,
             2,
@@ -1746,7 +1864,7 @@ mod test {
             write_extension(RTP_EXT_ID_AUDIO_LEVEL, [0x21u8]),
             write_extension(RTP_EXT_ID_TCC_SEQNUM, 0x5678u16),
         );
-        let (packet, payload_range) = Packet::write_serialized(
+        let (packet, payload_range) = UnencryptedPacket::write_serialized(
             false,
             1,
             2,
@@ -1781,7 +1899,7 @@ mod test {
             write_extension(RTP_EXT_ID_TCC_SEQNUM, 0x5678u16),
             [0u8, 0u8, 0u8, 0u8],
         );
-        let (packet, payload_range) = Packet::write_serialized(
+        let (packet, payload_range) = UnencryptedPacket::write_serialized(
             false,
             1,
             2,
@@ -1814,7 +1932,7 @@ mod test {
     #[test]
     fn test_parse_rtp_header_with_orientation() {
         let extensions = write_extension(RTP_EXT_ID_VIDEO_ORIENTATION, [0x1u8]);
-        let (packet, payload_range) = Packet::write_serialized(
+        let (packet, payload_range) = UnencryptedPacket::write_serialized(
             false,
             1,
             2,
@@ -1844,7 +1962,7 @@ mod test {
         );
 
         let extensions = write_extension(RTP_EXT_ID_VIDEO_ORIENTATION, [0x2u8]);
-        let (packet, payload_range) = Packet::write_serialized(
+        let (packet, payload_range) = UnencryptedPacket::write_serialized(
             false,
             1,
             2,
@@ -1878,7 +1996,7 @@ mod test {
             write_extension(RTP_EXT_ID_VIDEO_ORIENTATION, [0x3u8]),
             [0u8, 0u8, 0u8, 0u8],
         );
-        let (packet, payload_range) = Packet::write_serialized(
+        let (packet, payload_range) = UnencryptedPacket::write_serialized(
             false,
             1,
             2,
@@ -1919,7 +2037,7 @@ mod test {
             ..Default::default()
         };
         let extensions = write_dependency_descriptor(&dependency_descriptor);
-        let (packet, payload_range) = Packet::write_serialized(
+        let (packet, payload_range) = UnencryptedPacket::write_serialized(
             false,
             1,
             2,
@@ -1992,7 +2110,7 @@ mod test {
             write_dependency_descriptor(&dependency_descriptor),
         );
 
-        let (packet, payload_range) = Packet::write_serialized(
+        let (packet, payload_range) = UnencryptedPacket::write_serialized(
             false,
             1,
             2,
@@ -2051,7 +2169,7 @@ mod test {
             [0u8], // tail padding
         );
 
-        let (packet, payload_range) = Packet::write_serialized(
+        let (packet, payload_range) = UnencryptedPacket::write_serialized(
             false,
             1,
             2,

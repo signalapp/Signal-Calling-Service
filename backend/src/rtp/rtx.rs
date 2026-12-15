@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use calling_common::{DemuxId, Duration, Instant, TwoGenerationCache};
 use metrics::event;
 
-use super::{Packet, types::*};
+use super::{UnencryptedPacket, types::*};
 use crate::{call::DemuxIdExt, rtp::tcc};
 
 const RTX_PAYLOAD_TYPE_OFFSET: PayloadType = 10;
@@ -21,7 +21,8 @@ pub(super) struct RtxSender {
     // The key includes an SSRC because we send packets with many SSRCs
     // and a truncated seqnum because we need to look them up by
     // seqnums in NACKs which are truncated.
-    previously_sent_by_seqnum: TwoGenerationCache<(Ssrc, TruncatedSequenceNumber), Packet<Vec<u8>>>,
+    previously_sent_by_seqnum:
+        TwoGenerationCache<(Ssrc, TruncatedSequenceNumber), UnencryptedPacket<Vec<u8>>>,
     next_outgoing_seqnum_by_ssrc: HashMap<Ssrc, FullSequenceNumber>,
 }
 
@@ -46,7 +47,11 @@ impl RtxSender {
         seqnum
     }
 
-    pub(super) fn remember_sent(&mut self, outgoing: Packet<Vec<u8>>, departed: Instant) {
+    pub(super) fn remember_sent(
+        &mut self,
+        outgoing: UnencryptedPacket<Vec<u8>>,
+        departed: Instant,
+    ) {
         if !outgoing.is_past_deadline(departed) {
             self.previously_sent_by_seqnum.insert(
                 (
@@ -65,7 +70,7 @@ impl RtxSender {
         seqnum: TruncatedSequenceNumber,
         now: Instant,
         get_tcc_seqnum: impl FnOnce() -> tcc::FullSequenceNumber,
-    ) -> Option<Packet<Vec<u8>>> {
+    ) -> Option<UnencryptedPacket<Vec<u8>>> {
         let rtx_ssrc = to_rtx_ssrc(ssrc);
         let rtx_seqnum = *self.get_next_seqnum_mut(rtx_ssrc);
 
@@ -98,7 +103,7 @@ impl RtxSender {
         &mut self,
         rtx_ssrc: Ssrc,
         tcc_seqnum: tcc::FullSequenceNumber,
-    ) -> Packet<Vec<u8>> {
+    ) -> UnencryptedPacket<Vec<u8>> {
         // TODO: Use RTX packets from the cache if there are any.
 
         // This just needs to be something the clients won't try and decode as video.
@@ -108,7 +113,7 @@ impl RtxSender {
         const PADDING_PAYLOAD: [u8; 1136] = [0u8; 1136];
 
         let rtx_seqnum = self.increment_seqnum(rtx_ssrc);
-        Packet::with_empty_tag(
+        UnencryptedPacket::with_empty_tag(
             PADDING_PAYLOAD_TYPE,
             rtx_seqnum,
             PADDING_TIMESTAMP,
@@ -172,11 +177,15 @@ mod test {
         let history_limit = Duration::from_millis(10000);
         let mut rtx_sender = RtxSender::new(history_limit);
 
-        fn sent_packet(ssrc: Ssrc, seqnum: FullSequenceNumber, now: Instant) -> Packet<Vec<u8>> {
+        fn sent_packet(
+            ssrc: Ssrc,
+            seqnum: FullSequenceNumber,
+            now: Instant,
+        ) -> UnencryptedPacket<Vec<u8>> {
             let timestamp = seqnum as TruncatedTimestamp;
             let tcc_seqnum = seqnum;
             let payload = &[];
-            Packet::with_empty_tag(
+            UnencryptedPacket::with_empty_tag(
                 VP8_PAYLOAD_TYPE,
                 seqnum,
                 timestamp,
@@ -194,10 +203,10 @@ mod test {
             tcc_seqnum: tcc::FullSequenceNumber,
             now: Instant,
             pending_retransmission: bool,
-        ) -> Packet<Vec<u8>> {
+        ) -> UnencryptedPacket<Vec<u8>> {
             let timestamp = seqnum as TruncatedTimestamp;
             let payload = &(seqnum as u16).to_be_bytes();
-            let mut rtx = Packet::with_empty_tag(
+            let mut rtx = UnencryptedPacket::with_empty_tag(
                 VP8_RTX_PAYLOAD_TYPE,
                 rtx_seqnum,
                 timestamp,
@@ -215,10 +224,10 @@ mod test {
             rtx_ssrc: Ssrc,
             rtx_seqnum: FullSequenceNumber,
             tcc_seqnum: tcc::FullSequenceNumber,
-        ) -> Packet<Vec<u8>> {
+        ) -> UnencryptedPacket<Vec<u8>> {
             const PAYLOAD: [u8; 1136] = [0u8; 1136];
             let timestamp = 0;
-            Packet::with_empty_tag(
+            UnencryptedPacket::with_empty_tag(
                 99,
                 rtx_seqnum,
                 timestamp,

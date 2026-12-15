@@ -5,7 +5,7 @@
 
 use std::{cmp::Ordering, collections::BinaryHeap};
 
-use crate::rtp::{FullSequenceNumber, Packet};
+use crate::rtp::{FullSequenceNumber, UnencryptedPacket};
 
 /// Simple packet buffer. Stores up to some maximum number of packets via
 /// [`PacketBuffer::push_packet_and_yield`], before it starts yielding packets. The packets
@@ -25,11 +25,11 @@ pub struct PacketBuffer {
 #[derive(Debug)]
 struct BufferedPacket {
     seqnum: FullSequenceNumber,
-    packet: Box<Packet<Vec<u8>>>,
+    packet: Box<UnencryptedPacket<Vec<u8>>>,
 }
 
 impl BufferedPacket {
-    fn new(packet: &Packet<&[u8]>) -> Self {
+    fn new(packet: &UnencryptedPacket<&[u8]>) -> Self {
         Self {
             seqnum: packet.seqnum(),
             packet: Box::new(packet.to_owned()),
@@ -69,7 +69,7 @@ impl PacketBuffer {
 
     /// Removes all packets that are currently in the buffer. The packets in the returned
     /// vector are sorted according to their seqnums, in the ascending order.
-    pub fn drain(&mut self) -> Vec<Packet<Vec<u8>>> {
+    pub fn drain(&mut self) -> Vec<UnencryptedPacket<Vec<u8>>> {
         let mut packets = Vec::with_capacity(self.packets.len());
         while let Some(buffered) = self.packets.pop() {
             packets.push(*buffered.packet);
@@ -79,7 +79,10 @@ impl PacketBuffer {
 
     /// Pushes a packet into the buffer. If the buffer is full, a buffered packet with the smallest
     /// seqnum will be removed from the buffer and yielded.
-    pub fn push_packet_and_yield(&mut self, packet: &Packet<&[u8]>) -> Option<Packet<Vec<u8>>> {
+    pub fn push_packet_and_yield(
+        &mut self,
+        packet: &UnencryptedPacket<&[u8]>,
+    ) -> Option<UnencryptedPacket<Vec<u8>>> {
         self.packets.push(BufferedPacket::new(packet));
         if self.packets.len() > self.max_packets {
             self.packets.pop().map(|buffered| *buffered.packet)
@@ -92,10 +95,12 @@ impl PacketBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rtp::{DependencyDescriptor, MandatoryDescriptorFields, VP9_PAYLOAD_TYPE};
+    use crate::rtp::{
+        DependencyDescriptor, MandatoryDescriptorFields, UnencryptedPacket, VP9_PAYLOAD_TYPE,
+    };
 
-    fn make_packet(seqnum: FullSequenceNumber) -> Packet<Vec<u8>> {
-        Packet::with_dependency_descriptor(
+    fn make_packet(seqnum: FullSequenceNumber) -> UnencryptedPacket<Vec<u8>> {
+        UnencryptedPacket::with_dependency_descriptor(
             VP9_PAYLOAD_TYPE,
             seqnum,
             0,
@@ -113,7 +118,7 @@ mod tests {
         )
     }
 
-    fn seqnums(packets: &[Packet<Vec<u8>>]) -> Vec<FullSequenceNumber> {
+    fn seqnums(packets: &[UnencryptedPacket<Vec<u8>>]) -> Vec<FullSequenceNumber> {
         packets.iter().map(|p| p.seqnum()).collect()
     }
 

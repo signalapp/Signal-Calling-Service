@@ -26,7 +26,7 @@ use metrics::*;
 use nack::*;
 pub use nack::{Nack, write_nack};
 use packet::*;
-pub use packet::{Header, Packet, RtpStreamAllocation, SpatialLayer};
+pub use packet::{EncryptedPacket, Header, RtpStreamAllocation, SpatialLayer, UnencryptedPacket};
 use rtcp::*;
 pub use rtcp::{ControlPacket, KeyFrameRequest, SenderReport};
 pub use rtx::to_rtx_ssrc;
@@ -298,7 +298,7 @@ impl Endpoint {
         encrypted: &'packet mut [u8],
         template_dependency_structure: Option<&TemplateDependencyStructure>,
         now: Instant,
-    ) -> Option<Packet<&'packet mut [u8]>> {
+    ) -> Option<UnencryptedPacket<&'packet mut [u8]>> {
         // Header::parse will log a warning for every place where it fails to parse.
         let header = Header::parse(encrypted, template_dependency_structure)?;
 
@@ -334,33 +334,32 @@ impl Endpoint {
             }
         }
 
-        let mut incoming = Packet::new(
+        let incoming = EncryptedPacket::new(
             &header,
             seqnum_in_header,
             None,
             false,
             tcc_seqnum,
-            true,
             Some(now + PACKET_LIFETIME),
             0,
             max_seqnum == seqnum_in_header,
             encrypted,
         );
 
-        let decrypt_failed = incoming
-            .decrypt_in_place(&self.decrypt.rtp.key, &self.decrypt.rtp.salt)
-            .is_none();
-        if decrypt_failed {
+        let ssrc = incoming.ssrc();
+        let seqnum = incoming.seqnum();
+        let payload_type = incoming.payload_type();
+        let payload_range = incoming.payload_range();
+
+        let Some(mut incoming) = incoming.decrypt(&self.decrypt.rtp.key, &self.decrypt.rtp.salt)
+        else {
             event!("calling.rtp.decryption_failed");
             debug!(
                 "Invalid RTP: decryption failed; ssrc: {}, seqnum: {}, pt: {}, payload_range: {:?}",
-                incoming.ssrc(),
-                incoming.seqnum(),
-                incoming.payload_type(),
-                incoming.payload_range(),
+                ssrc, seqnum, payload_type, payload_range,
             );
             return None;
-        }
+        };
 
         // Commit state changes
         let ssrc_state = self.incoming_ssrc_state_mut(header.ssrc);
@@ -524,7 +523,11 @@ impl Endpoint {
     // Mutates the seqnum and transport-cc seqnum and encrypts the packet in place.
     // Also remembers the transport-cc seqnum for receiving and processing packets later.
     // TODO: Use Result instead of Option.
-    pub fn send_rtp(&mut self, incoming: Packet<Vec<u8>>, now: Instant) -> Option<Packet<Vec<u8>>> {
+    pub fn send_rtp(
+        &mut self,
+        incoming: UnencryptedPacket<Vec<u8>>,
+        now: Instant,
+    ) -> Option<EncryptedPacket<Vec<u8>>> {
         let mut outgoing = incoming;
         if outgoing.is_rtx() {
             outgoing.set_seqnum_in_header(self.rtx_sender.increment_seqnum(outgoing.ssrc_in_header))
@@ -538,7 +541,7 @@ impl Endpoint {
         ssrc: Ssrc,
         seqnum: TruncatedSequenceNumber,
         now: Instant,
-    ) -> Option<Packet<Vec<u8>>> {
+    ) -> Option<EncryptedPacket<Vec<u8>>> {
         let tcc_sender = &mut self.tcc_sender;
         let rtx_sender = &mut self.rtx_sender;
         let rtx = rtx_sender.resend_as_rtx(ssrc, seqnum, now, || tcc_sender.increment_seqnum())?;
@@ -549,7 +552,11 @@ impl Endpoint {
         self.rtx_sender.mark_as_sent(ssrc, seqnum);
     }
 
-    pub fn send_padding(&mut self, rtx_ssrc: Ssrc, now: Instant) -> Option<Packet<Vec<u8>>> {
+    pub fn send_padding(
+        &mut self,
+        rtx_ssrc: Ssrc,
+        now: Instant,
+    ) -> Option<EncryptedPacket<Vec<u8>>> {
         let tcc_seqnum = self.tcc_sender.increment_seqnum();
         let padding = self.rtx_sender.send_padding(rtx_ssrc, tcc_seqnum);
         self.encrypt_and_send_rtp(padding, now)
@@ -557,25 +564,24 @@ impl Endpoint {
 
     fn encrypt_and_send_rtp(
         &mut self,
-        mut outgoing: Packet<Vec<u8>>,
+        outgoing: UnencryptedPacket<Vec<u8>>,
         now: Instant,
-    ) -> Option<Packet<Vec<u8>>> {
+    ) -> Option<EncryptedPacket<Vec<u8>>> {
         // Remember the packet sent for RTX before we encrypt it.
         if is_rtxable_payload_type(outgoing.payload_type()) {
             self.rtx_sender.remember_sent(outgoing.to_owned(), now);
         }
         // Don't remember the packet sent for TCC until after we actually send it.
         // (see remember_sent_for_tcc)
-        outgoing.encrypt_in_place(&self.encrypt.rtp.key, &self.encrypt.rtp.salt)?;
-        Some(outgoing)
+        outgoing.encrypt(&self.encrypt.rtp.key, &self.encrypt.rtp.salt)
     }
 
-    pub fn remember_sent(&mut self, outgoing: &Packet<Vec<u8>>, now: Instant) {
+    pub fn remember_sent(&mut self, outgoing: &EncryptedPacket<Vec<u8>>, now: Instant) {
         self.remember_sent_for_tcc(outgoing, now);
         self.remember_sent_for_reports(outgoing, now);
     }
 
-    fn remember_sent_for_tcc(&mut self, outgoing: &Packet<Vec<u8>>, now: Instant) {
+    fn remember_sent_for_tcc(&mut self, outgoing: &EncryptedPacket<Vec<u8>>, now: Instant) {
         if let Some(tcc_seqnum) = outgoing.tcc_seqnum {
             self.tcc_sender
                 .remember_sent(tcc_seqnum, outgoing.size(), now);
@@ -626,7 +632,7 @@ impl Endpoint {
 
     // counts packets/bytes and remembers timestamps for sender reports
     // does not consider RTX packets or Client <-> SFU data packets
-    pub fn remember_sent_for_reports(&mut self, outgoing: &Packet<Vec<u8>>, now: Instant) {
+    pub fn remember_sent_for_reports(&mut self, outgoing: &EncryptedPacket<Vec<u8>>, now: Instant) {
         if outgoing.is_rtx() || outgoing.is_data() {
             return;
         }
@@ -1026,28 +1032,35 @@ pub mod fuzz {
         [0u8; SRTP_KEY_LEN].into()
     }
 
+    fn decrypt_or_pretend(
+        packet: EncryptedPacket<Vec<u8>>,
+        key: &Key,
+        salt: &Salt,
+    ) -> UnencryptedPacket<Vec<u8>> {
+        let pretend = packet.passthrough_pretend_decrypt();
+        packet.decrypt(key, salt).unwrap_or(pretend)
+    }
+
     pub fn parse_and_forward_rtp_for_fuzzing(data: Vec<u8>) -> Option<Vec<u8>> {
         let header = Header::parse(&data, None)?;
 
-        let mut incoming = Packet::new(
+        let incoming = EncryptedPacket::new(
             &header,
             Default::default(),
             None,
             false,
             Default::default(),
-            true,
             None,
             0,
             false,
             data,
         );
 
+        let mut incoming = decrypt_or_pretend(incoming, &fuzzing_key(), &Default::default());
+
         if header.has_padding {
             incoming.padding_byte_count = incoming.payload()[incoming.payload().len() - 1];
         }
-
-        let _ = incoming.decrypt_in_place(&fuzzing_key(), &Default::default());
-        incoming.encrypted = false;
 
         if is_rtx_payload_type(header.payload_type) {
             let original_seqnum = if let Some((seqnum_in_payload, _)) = read_u16(incoming.payload())
@@ -1068,7 +1081,7 @@ pub mod fuzz {
         outgoing.set_seqnum_in_header(Default::default());
         outgoing.set_timestamp_in_header(Default::default());
         outgoing.set_tcc_seqnum_in_header_if_present(Default::default);
-        outgoing.encrypt_in_place(&fuzzing_key(), &Default::default());
+        let outgoing = outgoing.encrypt(&fuzzing_key(), &Default::default())?;
         Some(outgoing.into_serialized())
     }
 
@@ -1079,8 +1092,6 @@ pub mod fuzz {
 
 #[cfg(test)]
 mod test {
-    use std::borrow::BorrowMut;
-
     use calling_common::DataSize;
 
     use super::*;
@@ -1097,28 +1108,34 @@ mod test {
         let now = Instant::now();
         let at = |millis| now + Duration::from_millis(millis);
         let mut sender = Endpoint::new(receiver_key.clone(), sender_key.clone(), now, 1, 2);
-        let mut receiver = Endpoint::new(sender_key.clone(), receiver_key, now, 1, 2);
+        let mut receiver = Endpoint::new(sender_key.clone(), receiver_key.clone(), now, 1, 2);
+
+        let payload1 = [4, 5, 6];
 
         let mut sent1 = sender
             .send_rtp(
-                Packet::with_empty_tag(
+                UnencryptedPacket::with_empty_tag(
                     VP8_PAYLOAD_TYPE,
                     1,
                     2,
                     3,
                     Some(0),
                     Some(at(10)),
-                    &[4, 5, 6],
+                    &payload1,
                 ),
                 at(10),
             )
             .unwrap();
-        let received1 = receiver
-            .receive_rtp(sent1.serialized.borrow_mut(), None, at(10))
+        let sent1_decrypted = sent1
+            .to_owned()
+            .decrypt(&receiver_key.rtp.key, &receiver_key.rtp.salt)
             .unwrap();
-        sent1.encrypted = false; // Got decrypted by the above
+        let received1 = receiver
+            .receive_rtp(sent1.serialized_mut(), None, at(10))
+            .unwrap();
         let received1 = received1.to_owned();
-        assert_eq!(sent1, received1);
+        assert_eq!(sent1_decrypted, received1);
+        assert_eq!(payload1, received1.payload());
         let empty: Vec<Vec<u8>> = vec![];
         assert_eq!(
             empty,
@@ -1128,45 +1145,54 @@ mod test {
         );
         assert_eq!(Some(1), sent1.tcc_seqnum);
 
-        let mut sent2 = sender
+        let payload2 = [5, 6, 7];
+        let sent2 = sender
             .send_rtp(
-                Packet::with_empty_tag(
+                UnencryptedPacket::with_empty_tag(
                     VP8_PAYLOAD_TYPE,
                     2,
                     4,
                     3,
                     Some(0),
                     Some(at(20)),
-                    &[5, 6, 7],
+                    &payload2,
                 ),
                 at(20),
             )
             .unwrap();
         // Simulate never received
-        sent2.decrypt_in_place(&sender_key.rtp.key, &sender_key.rtp.salt);
-        assert_eq!(&[5, 6, 7], sent2.payload());
+        let sent2 = sent2
+            .decrypt(&sender_key.rtp.key, &sender_key.rtp.salt)
+            .unwrap();
+        assert_eq!(payload2, sent2.payload());
         assert_eq!(Some(2), sent2.tcc_seqnum);
 
+        let payload3 = [6, 7, 8];
         let mut sent3 = sender
             .send_rtp(
-                Packet::with_empty_tag(
+                UnencryptedPacket::with_empty_tag(
                     VP8_PAYLOAD_TYPE,
                     3,
                     6,
                     3,
                     Some(0),
                     Some(at(20)),
-                    &[6, 7, 8],
+                    &payload3,
                 ),
                 at(30),
             )
             .unwrap();
-        let received3 = receiver
-            .receive_rtp(sent3.serialized.borrow_mut(), None, at(20))
+        let sent3_decrypted = sent3
+            .to_owned()
+            .decrypt(&receiver_key.rtp.key, &receiver_key.rtp.salt)
             .unwrap();
-        sent3.encrypted = false; // Got decrypted by the above
+        let received3 = receiver
+            .receive_rtp(sent3.serialized_mut(), None, at(20))
+            .unwrap();
         let received3 = received3.to_owned();
-        assert_eq!(sent3, received3);
+        assert_eq!(sent3_decrypted, received3);
+        assert_eq!(payload3, received3.payload());
+
         assert_eq!(Some(3), sent3.tcc_seqnum);
         let mut nacks: Vec<Vec<u8>> = receiver
             .send_nacks(at(40), Duration::from_millis(200))
@@ -1186,14 +1212,20 @@ mod test {
         );
 
         let mut resent2 = sender.resend_rtp(3, 2, at(50)).unwrap();
-        let received2 = receiver
-            .receive_rtp(resent2.serialized.borrow_mut(), None, at(60))
+        let mut resent2_serialized = resent2.serialized_mut().to_vec();
+        let mut received2 = receiver
+            .receive_rtp(&mut resent2_serialized, None, at(60))
             .unwrap();
-        resent2.encrypted = false; // Got decrypted by the above
-        let mut received2 = received2.to_owned();
         received2.deadline = resent2.deadline; // tweak deadline to match
         received2.pending_retransmission = true; // tweak to match
-        assert_eq!(resent2, received2);
+        let resent2_decrypted = resent2
+            .to_owned()
+            .decrypt(&receiver_key.rtp.key, &receiver_key.rtp.salt)
+            .unwrap();
+        let received2 = received2.to_owned();
+        assert_eq!(resent2_decrypted, received2);
+
+        assert_eq!(payload2, received2.payload());
         assert_eq!(sent2.payload_type(), resent2.payload_type());
         assert_eq!(VP8_RTX_PAYLOAD_TYPE, resent2.payload_type_in_header);
         assert_eq!(sent2.ssrc(), resent2.ssrc());
@@ -1201,7 +1233,6 @@ mod test {
         assert_eq!(sent2.seqnum(), resent2.seqnum());
         assert_eq!(1, resent2.seqnum_in_header);
         assert_eq!(sent2.timestamp, resent2.timestamp);
-        assert_eq!(sent2.payload(), resent2.payload());
         assert_eq!(Some(4), resent2.tcc_seqnum);
         // Give enough time to retransmit a NACK but make sure we don't retransmit
         // because we've now received it.
@@ -1216,7 +1247,7 @@ mod test {
             .send_rtp(sent2.rewrite(33, 22, 44), at(70))
             .unwrap();
         let forwarded2 = sender
-            .receive_rtp(forwarded2.serialized.borrow_mut(), None, at(80))
+            .receive_rtp(forwarded2.serialized_mut(), None, at(80))
             .unwrap();
         let forwarded2 = forwarded2.to_owned();
         assert_eq!(sent2.payload_type(), forwarded2.payload_type());
@@ -1227,18 +1258,16 @@ mod test {
         assert_eq!(Some(1), forwarded2.tcc_seqnum);
 
         // RTX to RTX
-        let mut reforwarded2 = receiver
-            .send_rtp(resent2.rewrite(33, 22, 44), at(70))
-            .unwrap();
-        assert_eq!(1, reforwarded2.seqnum_in_header);
-        assert_eq!(Some(22), reforwarded2.seqnum_in_payload);
-        let reforwarded2 = sender.receive_rtp(reforwarded2.serialized.borrow_mut(), None, at(90));
+        let mut forwarded2_rtx = receiver.resend_rtp(33, 22, at(90)).unwrap();
+        assert_eq!(1, forwarded2_rtx.seqnum_in_header);
+        assert_eq!(Some(22), forwarded2_rtx.seqnum_in_payload);
+        let reforwarded2 = sender.receive_rtp(forwarded2_rtx.serialized_mut(), None, at(90));
         assert_eq!(reforwarded2, None);
 
         // Padding
         let mut padding = sender.send_padding(4, at(100)).unwrap();
         let received_padding = receiver
-            .receive_rtp(padding.serialized.borrow_mut(), None, at(110))
+            .receive_rtp(padding.serialized_mut(), None, at(110))
             .unwrap();
         assert_eq!(99, received_padding.payload_type());
         assert_eq!(99, received_padding.payload_type_in_header);
@@ -1326,7 +1355,15 @@ mod test {
 
         let mut sent1a = sender
             .send_rtp(
-                Packet::with_empty_tag(VP8_PAYLOAD_TYPE, 1, 2, 3, Some(0), None, &[4, 5, 6]),
+                UnencryptedPacket::with_empty_tag(
+                    VP8_PAYLOAD_TYPE,
+                    1,
+                    2,
+                    3,
+                    Some(0),
+                    None,
+                    &[4, 5, 6],
+                ),
                 at(10),
             )
             .unwrap();
@@ -1334,7 +1371,15 @@ mod test {
         let mut sent1c = sent1a.clone();
         let mut sent2a = sender
             .send_rtp(
-                Packet::with_empty_tag(VP8_PAYLOAD_TYPE, 2, 2, 3, Some(0), None, &[4, 5, 6]),
+                UnencryptedPacket::with_empty_tag(
+                    VP8_PAYLOAD_TYPE,
+                    2,
+                    2,
+                    3,
+                    Some(0),
+                    None,
+                    &[4, 5, 6],
+                ),
                 at(10),
             )
             .unwrap();
@@ -1342,20 +1387,28 @@ mod test {
         let mut sent2c = sent2a.clone();
         let mut sent200a = sender
             .send_rtp(
-                Packet::with_empty_tag(VP8_PAYLOAD_TYPE, 200, 2, 3, Some(0), None, &[4, 5, 6]),
+                UnencryptedPacket::with_empty_tag(
+                    VP8_PAYLOAD_TYPE,
+                    200,
+                    2,
+                    3,
+                    Some(0),
+                    None,
+                    &[4, 5, 6],
+                ),
                 at(10),
             )
             .unwrap();
         let mut sent200b = sent200a.clone();
 
-        let received1a = receiver.receive_rtp(sent1a.serialized.borrow_mut(), None, at(10));
-        let received1b = receiver.receive_rtp(sent1b.serialized.borrow_mut(), None, at(10));
-        let received2a = receiver.receive_rtp(sent2a.serialized.borrow_mut(), None, at(10));
-        let received2b = receiver.receive_rtp(sent2b.serialized.borrow_mut(), None, at(10));
-        let received200a = receiver.receive_rtp(sent200a.serialized.borrow_mut(), None, at(10));
-        let received200b = receiver.receive_rtp(sent200b.serialized.borrow_mut(), None, at(10));
-        let received1c = receiver.receive_rtp(sent1c.serialized.borrow_mut(), None, at(10));
-        let received2c = receiver.receive_rtp(sent2c.serialized.borrow_mut(), None, at(10));
+        let received1a = receiver.receive_rtp(sent1a.serialized_mut(), None, at(10));
+        let received1b = receiver.receive_rtp(sent1b.serialized_mut(), None, at(10));
+        let received2a = receiver.receive_rtp(sent2a.serialized_mut(), None, at(10));
+        let received2b = receiver.receive_rtp(sent2b.serialized_mut(), None, at(10));
+        let received200a = receiver.receive_rtp(sent200a.serialized_mut(), None, at(10));
+        let received200b = receiver.receive_rtp(sent200b.serialized_mut(), None, at(10));
+        let received1c = receiver.receive_rtp(sent1c.serialized_mut(), None, at(10));
+        let received2c = receiver.receive_rtp(sent2c.serialized_mut(), None, at(10));
 
         assert!(received1a.is_some());
         assert!(received1b.is_none());

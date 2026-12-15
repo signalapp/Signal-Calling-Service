@@ -18,7 +18,7 @@ use log::*;
 use metrics::event;
 
 use super::{
-    OPUS_PAYLOAD_TYPE, Packet, VERSION, VP8_PAYLOAD_TYPE,
+    EncryptedPacket, OPUS_PAYLOAD_TYPE, VERSION, VP8_PAYLOAD_TYPE,
     nack::{Nack, parse_nack},
     srtp::{Iv, Key, SRTP_AUTH_TAG_LEN, SRTP_IV_LEN, Salt},
     types::*,
@@ -725,7 +725,7 @@ impl RtcpReportSender {
     }
 
     /// Remembers details about packets being sent from the SFU to a client
-    pub(super) fn remember_sent(&mut self, outgoing: &Packet<Vec<u8>>, now: Instant) {
+    pub(super) fn remember_sent(&mut self, outgoing: &EncryptedPacket<Vec<u8>>, now: Instant) {
         if outgoing.is_rtx() || outgoing.is_data() {
             return;
         }
@@ -2082,7 +2082,7 @@ mod test {
         let mut seqnum: FullSequenceNumber = 1;
         let mut sent = 0;
         let mut next_packet = |pt, packet_size| {
-            let packet = Packet::with_empty_tag(
+            let packet = EncryptedPacket::with_empty_tag(
                 pt,
                 seqnum,
                 sent * rtp_interval,
@@ -2192,7 +2192,7 @@ mod test {
         let write_sender_info = |preserves_rtp_timestamps| {
             let mut report_sender = RtcpReportSender::new(now);
             report_sender.remember_sent(
-                &Packet::with_empty_tag(
+                &EncryptedPacket::with_empty_tag(
                     OPUS_PAYLOAD_TYPE,
                     1,
                     sent_rtp_ts,
@@ -2258,7 +2258,15 @@ mod test {
 
         let mut report_sender = RtcpReportSender::new(now);
         report_sender.remember_sent(
-            &Packet::with_empty_tag(OPUS_PAYLOAD_TYPE, 1, 960, ssrc, None, None, &[1u8; 5]),
+            &EncryptedPacket::with_empty_tag(
+                OPUS_PAYLOAD_TYPE,
+                1,
+                960,
+                ssrc,
+                None,
+                None,
+                &[1u8; 5],
+            ),
             at(0),
         );
 

@@ -30,7 +30,7 @@ use calling_backend::{
         DeviceToSfu,
         device_to_sfu::{VideoRequestMessage, video_request_message::VideoRequest},
     },
-    rtp::{self, OPUS_PAYLOAD_TYPE, Packet, new_master_key_material},
+    rtp::{self, OPUS_PAYLOAD_TYPE, UnencryptedPacket, new_master_key_material},
     transportcc::Ack,
     *,
 };
@@ -311,7 +311,7 @@ fn main() -> Result<()> {
             let truncated_ntp = (ntp_now() >> 16) as u32;
             BigEndian::write_u32(&mut out_buf[0..4], truncated_ntp);
 
-            let packet = Packet::with_empty_tag(
+            let packet = UnencryptedPacket::with_empty_tag(
                 OPUS_PAYLOAD_TYPE,
                 audio_sequence,
                 truncated_ntp,
@@ -341,7 +341,7 @@ fn main() -> Result<()> {
             BigEndian::write_u32(&mut out_buf[0..4], truncated_ntp);
 
             let packets = [
-                Packet::dummy_video(
+                UnencryptedPacket::dummy_video(
                     video0_sequence,
                     video0_ssrc,
                     frame,
@@ -350,7 +350,7 @@ fn main() -> Result<()> {
                     truncated_ntp,
                     &out_buf[0..400],
                 ),
-                Packet::dummy_video(
+                UnencryptedPacket::dummy_video(
                     video1_sequence,
                     video1_ssrc,
                     frame,
@@ -359,7 +359,7 @@ fn main() -> Result<()> {
                     truncated_ntp,
                     &out_buf[0..1100],
                 ),
-                Packet::dummy_video(
+                UnencryptedPacket::dummy_video(
                     video2_sequence,
                     video2_ssrc,
                     frame,
@@ -368,7 +368,7 @@ fn main() -> Result<()> {
                     truncated_ntp,
                     &out_buf[0..1100],
                 ),
-                Packet::dummy_video(
+                UnencryptedPacket::dummy_video(
                     video2_sequence + 1,
                     video2_ssrc,
                     frame,
@@ -482,7 +482,7 @@ fn main() -> Result<()> {
                 },
             };
 
-            let packet = Packet::with_empty_tag(
+            let packet = UnencryptedPacket::with_empty_tag(
                 CLIENT_SERVER_DATA_PAYLOAD_TYPE,
                 client_server_sequence,
                 0,
@@ -506,7 +506,7 @@ fn main() -> Result<()> {
                     ..Default::default()
                 };
 
-                let packet = Packet::with_empty_tag(
+                let packet = UnencryptedPacket::with_empty_tag(
                     CLIENT_SERVER_DATA_PAYLOAD_TYPE,
                     client_server_sequence,
                     0,
@@ -685,7 +685,7 @@ fn main() -> Result<()> {
             leave: Some(protos::device_to_sfu::LeaveMessage {}),
             ..Default::default()
         };
-        let packet = Packet::with_empty_tag(
+        let packet = UnencryptedPacket::with_empty_tag(
             CLIENT_SERVER_DATA_PAYLOAD_TYPE,
             audio_sequence,
             0,

@@ -308,7 +308,7 @@ impl Connection {
         incoming_packet: &'packet mut [u8],
         template_dependency_structure: Option<&TemplateDependencyStructure>,
         now: Instant,
-    ) -> Result<Option<rtp::Packet<&'packet mut [u8]>>, Error> {
+    ) -> Result<Option<rtp::UnencryptedPacket<&'packet mut [u8]>>, Error> {
         let size = incoming_packet.len();
         let ret = self.inner.write().handle_rtp_packet(
             incoming_packet,
@@ -373,7 +373,7 @@ impl Connection {
     #[inline(always)]
     pub fn send_or_enqueue_rtp(
         &self,
-        outgoing_rtp: rtp::Packet<Vec<u8>>,
+        outgoing_rtp: rtp::UnencryptedPacket<Vec<u8>>,
         // It would make more sense to return a Vec of packets, since the outgoing address is fixed,
         // but that actually makes it more difficult for sfu.rs to aggregate the
         // results of calling this across many connections.
@@ -793,7 +793,7 @@ impl ConnectionInner {
         incoming_packet: &'packet mut [u8],
         template_dependency_structure: Option<&TemplateDependencyStructure>,
         now: Instant,
-    ) -> Result<Option<rtp::Packet<&'packet mut [u8]>>, Error> {
+    ) -> Result<Option<rtp::UnencryptedPacket<&'packet mut [u8]>>, Error> {
         if self.closed {
             return Err(Error::ReceivedPacketWhileClosed);
         }
@@ -932,7 +932,7 @@ impl ConnectionInner {
 
     fn send_or_enqueue_rtp(
         &mut self,
-        outgoing_rtp: rtp::Packet<Vec<u8>>,
+        outgoing_rtp: rtp::UnencryptedPacket<Vec<u8>>,
         // It would make more sense to return a Vec of packets, since the outgoing address is fixed,
         // but that actually makes it more difficult for sfu.rs to aggregate the
         // results of calling this across many connections.
@@ -983,7 +983,9 @@ impl ConnectionInner {
             }
         } else if outgoing_rtp.tcc_seqnum().is_some() && outgoing_rtp.is_video() {
             // Queue outgoing video packets, even if there's no nominated connection.
-            self.congestion_control.pacer.force_enqueue(outgoing_rtp);
+            if let Some(outgoing_rtp) = rtp_endpoint.send_rtp(outgoing_rtp, now) {
+                self.congestion_control.pacer.force_enqueue(outgoing_rtp);
+            }
         }
         dequeue_time
     }
@@ -1286,10 +1288,7 @@ impl ConnectionRates {
 
 #[cfg(test)]
 mod connection_tests {
-    use std::{
-        borrow::Borrow,
-        net::{IpAddr, Ipv4Addr, SocketAddr},
-    };
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     use calling_common::{CallType, SystemTime, Writer};
     use candidate_selector::ScoringValues;
@@ -1433,13 +1432,13 @@ mod connection_tests {
         tcc_seqnum: Option<tcc::FullSequenceNumber>,
         encrypt: &rtp::KeysAndSalts,
         now: Instant,
-    ) -> rtp::Packet<Vec<u8>> {
+    ) -> rtp::EncryptedPacket<Vec<u8>> {
         let ssrc = 10000;
         let timestamp = 1000;
         // Note: for this to work with the RTX/NACK tests, this has to be a "NACKable" PT.
         let pt = 108;
         let payload = b"payload";
-        let mut incoming_rtp = rtp::Packet::with_empty_tag(
+        let incoming_rtp = rtp::UnencryptedPacket::with_empty_tag(
             pt,
             seqnum,
             timestamp,
@@ -1449,9 +1448,8 @@ mod connection_tests {
             payload,
         );
         incoming_rtp
-            .encrypt_in_place(&encrypt.rtp.key, &encrypt.rtp.salt)
-            .unwrap();
-        incoming_rtp
+            .encrypt(&encrypt.rtp.key, &encrypt.rtp.salt)
+            .unwrap()
     }
 
     fn new_encrypted_rtx_rtp(
@@ -1460,7 +1458,7 @@ mod connection_tests {
         tcc_seqnum: Option<tcc::FullSequenceNumber>,
         encrypt: &rtp::KeysAndSalts,
         now: Instant,
-    ) -> rtp::Packet<Vec<u8>> {
+    ) -> rtp::EncryptedPacket<Vec<u8>> {
         // This gets bumped to 10001 in to_rtx() below.
         let ssrc = 10000;
         let timestamp = 1000;
@@ -1468,7 +1466,7 @@ mod connection_tests {
         // This gets bumped to 118 in to_rtx() below.
         let pt = 108;
         let payload = b"payload";
-        let incoming_rtp = rtp::Packet::with_empty_tag(
+        let incoming_rtp = rtp::UnencryptedPacket::with_empty_tag(
             pt,
             seqnum,
             timestamp,
@@ -1477,22 +1475,20 @@ mod connection_tests {
             Some(now),
             payload,
         );
-        let mut incoming_rtx_rtp = incoming_rtp.to_rtx(rtx_seqnum);
+        let incoming_rtx_rtp = incoming_rtp.to_rtx(rtx_seqnum);
         incoming_rtx_rtp
-            .encrypt_in_place(&encrypt.rtp.key, &encrypt.rtp.salt)
-            .unwrap();
-        incoming_rtx_rtp
+            .encrypt(&encrypt.rtp.key, &encrypt.rtp.salt)
+            .unwrap()
     }
 
-    fn decrypt_rtp<T: Borrow<[u8]>>(
-        encrypted_rtp: &rtp::Packet<T>,
+    fn decrypt_rtp(
+        encrypted_rtp: &rtp::EncryptedPacket<Vec<u8>>,
         decrypt: &rtp::KeysAndSalts,
-    ) -> rtp::Packet<Vec<u8>> {
-        let mut decrypted_rtp: rtp::Packet<Vec<u8>> = encrypted_rtp.to_owned();
+    ) -> rtp::UnencryptedPacket<Vec<u8>> {
+        let decrypted_rtp = encrypted_rtp.to_owned();
         decrypted_rtp
-            .decrypt_in_place(&decrypt.rtp.key, &decrypt.rtp.salt)
-            .unwrap();
-        decrypted_rtp
+            .decrypt(&decrypt.rtp.key, &decrypt.rtp.salt)
+            .unwrap()
     }
 
     type TccAck = (tcc::FullSequenceNumber, tcc::RemoteInstant);
@@ -1864,9 +1860,9 @@ mod connection_tests {
         )
         .unwrap();
         let result = connection.handle_rtcp_packet(&mut nacks, at(30)).unwrap();
-        let mut expected_rtx = unencrypted_rtp.to_rtx(1);
-        expected_rtx
-            .encrypt_in_place(&encrypt.rtp.key, &encrypt.rtp.salt)
+        let expected_rtx = unencrypted_rtp.to_rtx(1);
+        let expected_rtx = expected_rtx
+            .encrypt(&encrypt.rtp.key, &encrypt.rtp.salt)
             .unwrap();
         assert_eq!(
             vec![(expected_rtx.into_serialized(), client_addr)],
@@ -1895,18 +1891,18 @@ mod connection_tests {
         )
         .unwrap();
         let result = connection.handle_rtcp_packet(&mut nacks2, at(40)).unwrap();
-        let mut expected_rtx = unencrypted_rtp.to_rtx(2);
-        expected_rtx
-            .encrypt_in_place(&encrypt.rtp.key, &encrypt.rtp.salt)
+        let expected_rtx = unencrypted_rtp.to_rtx(2);
+        let expected_rtx = expected_rtx
+            .encrypt(&encrypt.rtp.key, &encrypt.rtp.salt)
             .unwrap();
         assert_eq!(
             vec![(expected_rtx.into_serialized(), client_addr)],
             result.packets_to_send
         );
 
-        let mut expected_rtx2 = unencrypted_rtp2.to_rtx(3);
-        expected_rtx2
-            .encrypt_in_place(&encrypt.rtp.key, &encrypt.rtp.salt)
+        let expected_rtx2 = unencrypted_rtp2.to_rtx(3);
+        let expected_rtx2 = expected_rtx2
+            .encrypt(&encrypt.rtp.key, &encrypt.rtp.salt)
             .unwrap();
 
         let mut packets_to_send = vec![];
