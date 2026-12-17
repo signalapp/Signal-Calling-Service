@@ -58,10 +58,10 @@ const PACKET_BUFFER_SIZE: usize = 5;
 /// A VLA rate change of at most this percentage of the old rate is not "significant" -- see
 /// `ScalableVideoSender::vla_differs_significantly`.
 ///
-/// Every significant VLA change rebuilds the decode targets, suppresses forwarding for all
-/// receivers and reallocates the whole call. RingRTC sends rate-only VLA changes on keyframes
-/// only, and the rates almost never match exactly, so without a threshold every keyframe would
-/// reallocate.
+/// Every significant VLA change rebuilds the decode targets and reallocates the whole call; on
+/// a keyframe it also resets every receiver's decode target. RingRTC sends rate-only VLA
+/// changes on keyframes only, and the rates almost never match exactly, so without a threshold
+/// every keyframe would reallocate.
 ///
 /// This threshold is above the noise, and below the smallest gap between decode targets.
 const VLA_RATE_CHANGE_THRESHOLD_PCT: u64 = 9;
@@ -336,6 +336,24 @@ impl Receivers {
         }
     }
 
+    /// Revalidates every receiver's decode target against the sender's rebuilt decode targets
+    /// (see `ScalableVideoReceiver::handle_decode_targets_updated_on_delta_frame`).
+    /// Returns `true` if forwarding had to be suppressed for any receiver.
+    fn handle_decode_targets_updated_on_delta_frame(
+        &mut self,
+        sender: &ScalableVideoSender,
+        ext_info: &ExtendedPacketInfo,
+    ) -> bool {
+        let mut suppressed = false;
+        for receiver in self.0.values_mut() {
+            suppressed |= receiver.handle_decode_targets_updated_on_delta_frame(
+                sender,
+                &ext_info.frame_dependency_definition,
+            );
+        }
+        suppressed
+    }
+
     fn log_periodic_report(&self, sender: &ScalableVideoSender) {
         for receiver in self.0.values() {
             receiver.log_periodic_report(sender);
@@ -518,11 +536,27 @@ impl ScalableVideoState {
         event!("calling.svc.inbound.bytes", size.as_bytes() as usize);
         match self.sender.handle_packet(inbound_rtp) {
             Ok(ext_info) => {
-                // Allocation is required if the underlying dependency structure has been
-                // updated. Reset decode targets for all receivers since they could/are
-                // invalid at this point.
                 if ext_info.needs_allocation {
-                    self.receivers.suppress_forwarding();
+                    let is_keyframe = inbound_rtp
+                        .dependency_descriptor
+                        .as_ref()
+                        .is_some_and(|(descriptor, _)| descriptor.is_key_frame());
+                    if is_keyframe {
+                        // A keyframe brings the dependency structure, which can renumber the
+                        // decode targets, so no receiver's target can be trusted. We will be
+                        // reallocating. Each decode target switch that gets requested during
+                        // reallocation will complete on this same keyframe. Consequently,
+                        // forwarding suppression here is mostly a no-op, under normal
+                        // circumstances.
+                        self.receivers.suppress_forwarding();
+                    } else if self
+                        .receivers
+                        .handle_decode_targets_updated_on_delta_frame(&self.sender, &ext_info)
+                    {
+                        // A layer stopped on a delta frame, and some receiver can't continue
+                        // without a keyframe.
+                        event!("calling.svc.forwarding_suppressed_on_delta_frame");
+                    }
                 }
                 Ok(ext_info)
             }
@@ -648,6 +682,78 @@ impl ScalableVideoReceiver {
         }
     }
 
+    /// Called when the sender's decode targets were rebuilt on a delta frame, because the
+    /// active decode targets bitmask or the VLA changed. Keeps the receiver on its active
+    /// decode target if the sender still produces it. Otherwise, moves it down to
+    /// the highest lower target in the same spatial layer that the sender still produces.
+    ///
+    /// A different spatial layer can only be switched to on a keyframe (see
+    /// `evaluate_switching_point`).
+    ///
+    /// Without any useful targets, forwarding is suppressed.
+    ///
+    /// Returns `true` if forwarding was suppressed.
+    fn handle_decode_targets_updated_on_delta_frame(
+        &mut self,
+        sender: &ScalableVideoSender,
+        frame_dep: &FrameDependencyDefinition,
+    ) -> bool {
+        // Drop any pending switch as its target may no longer be produced, and the reallocation
+        // that follows the rebuild will select a new one.
+        self.switch_decode_target = None;
+        self.switch_decode_target_bitmask = ActiveDecodeTargetsBitmask::Uninitialized;
+
+        let Some(active_decode_target) = self.active_decode_target else {
+            return false;
+        };
+
+        let layers = &frame_dep
+            .template_dependency_structure()
+            .decode_target_layers;
+        let (Some(bitmask), Some(size), Some(active_layer)) = (
+            sender.active_decode_targets_bitmask.bitmask(),
+            sender.active_decode_targets_bitmask.size(),
+            layers.get(active_decode_target),
+        ) else {
+            self.suppress_forwarding();
+            return true;
+        };
+
+        let is_target_produced_by_sender = |target: DecodeTarget| {
+            bitmask & (1 << target) != 0
+                && sender
+                    .decode_targets
+                    .get(target)
+                    .is_some_and(|info| info.rate > DataRate::ZERO)
+        };
+
+        if is_target_produced_by_sender(active_decode_target) {
+            return false;
+        }
+
+        let is_target_viable = |target: DecodeTarget| {
+            layers
+                .get(target)
+                .is_some_and(|layer| layer.spatial_id == active_layer.spatial_id)
+                && is_target_produced_by_sender(target)
+        };
+
+        match (0..active_decode_target)
+            .rev()
+            .find(|&target| is_target_viable(target))
+        {
+            Some(target) => {
+                self.request_decode_target_switch(Some((target, size)));
+                self.switch_decode_target();
+                false
+            }
+            None => {
+                self.suppress_forwarding();
+                true
+            }
+        }
+    }
+
     /// Removes the currently selected active decode target and clears the pending decode
     /// target switch request.
     fn suppress_forwarding(&mut self) {
@@ -671,9 +777,8 @@ impl ScalableVideoReceiver {
                 self.switch_decode_target = None;
                 self.switch_decode_target_bitmask = ActiveDecodeTargetsBitmask::Uninitialized;
             } else if self.switch_decode_target != Some(target) {
-                let v = 1 << target;
                 let bitmask = ActiveDecodeTargetsBitmask::Available {
-                    bitmask: v | (v - 1),
+                    bitmask: 1 << target,
                     size,
                 };
                 self.switch_decode_target = Some(target);
@@ -1155,7 +1260,7 @@ impl ScalableVideoSender {
 
             // RingRTC only sends VLA updates on keyframes, where any resulting forwarding
             // suppression is resolved by the same packet. An update on a delta frame may
-            // suppress forwarding for all receivers until the next keyframe.
+            // suppress forwarding for some of the receivers.
             //
             // Note: We will also receive VLAs on spatial layer drops.
             if vla_updated && !descriptor.is_key_frame() {
@@ -1173,12 +1278,6 @@ impl ScalableVideoSender {
             if carries_state || vla_present {
                 self.last_state_update_frame_number =
                     max(self.last_state_update_frame_number, Some(full_frame_number));
-            }
-
-            // Forwarding suppression on a delta frame, whatever the cause (VLA, active decode
-            // targets bitmask, ...), stalls all receivers until the next keyframe.
-            if needs_allocation && !descriptor.is_key_frame() {
-                event!("calling.svc.forwarding_suppressed_on_delta_frame");
             }
 
             needs_allocation
@@ -2109,11 +2208,11 @@ mod tests {
 
         let receiver = state.receivers.get(DEMUX_A).unwrap();
         assert_eq!(receiver.switch_decode_target, Some(1));
-        // v = 1 << 1 = 2, so the bitmask is 2 | 1 over a 2-DT structure.
+        // Only the requested target is marked active, over a 2-DT structure.
         assert_eq!(
             receiver.switch_decode_target_bitmask,
             ActiveDecodeTargetsBitmask::Available {
-                bitmask: 0b11,
+                bitmask: 0b10,
                 size: 2,
             }
         );
@@ -3946,5 +4045,251 @@ mod tests {
         ));
         assert_eq!(receiver.frame_offset, 3);
         assert_eq!(receiver.last_sent_frame_number, Some(last_sent));
+    }
+
+    // === Decode target changes on delta frames ===
+
+    /// A delta packet that changes the active decode targets bitmask, as the encoder does when
+    /// it stops a layer.
+    fn make_packet_with_bitmask(
+        seqnum: u64,
+        frame_number: u16,
+        template_id: u8,
+        bitmask: u32,
+        size: usize,
+    ) -> UnencryptedPacket<Vec<u8>> {
+        let descriptor = DependencyDescriptor {
+            mandatory_fields: MandatoryDescriptorFields {
+                start_of_frame: true,
+                end_of_frame: true,
+                frame_dependency_template_id: template_id,
+                frame_number,
+            },
+            extended_fields: Some(ExtendedDescriptorFields {
+                active_decode_targets_bitmask: ActiveDecodeTargetsBitmask::Available {
+                    bitmask,
+                    size,
+                },
+                ..Default::default()
+            }),
+        };
+        UnencryptedPacket::with_dependency_descriptor(
+            VP9_PAYLOAD_TYPE,
+            seqnum,
+            0,
+            0x12345678,
+            descriptor,
+            &[],
+        )
+    }
+
+    /// 2-DT structure with one decode target per spatial layer: DT0 is S0 and DT1 is S1, each
+    /// on its own chain. The single template is a switch point for both, with both chains
+    /// intact.
+    fn make_l2t1_structure() -> TemplateDependencyStructure {
+        TemplateDependencyStructure::new(TemplateDependencyStructureFields {
+            template_id_offset: 0,
+            decode_target_count: 2,
+            chain_count: 2,
+            max_layer: Layer {
+                spatial_id: 1,
+                temporal_id: 0,
+            },
+            layers: [Layer::zero()].into(),
+            templates: vec![Template {
+                layer: Layer::zero(),
+                dtis: [Dti::Switch, Dti::Switch].into(),
+                fdiffs: Fdiffs::default(),
+                chains: [0u8, 0u8].into(),
+            }],
+            decode_target_layers: [
+                Layer::zero(),
+                Layer {
+                    spatial_id: 1,
+                    temporal_id: 0,
+                },
+            ]
+            .into(),
+            decode_target_chain_indices: Some([0u8, 1u8].into()),
+            resolutions: Some(
+                [
+                    Resolution {
+                        width: 320,
+                        height: 180,
+                    },
+                    Resolution {
+                        width: 640,
+                        height: 360,
+                    },
+                ]
+                .into(),
+            ),
+        })
+    }
+
+    fn make_keyframe_packet_l2t1(seqnum: u64, frame_number: u16) -> UnencryptedPacket<Vec<u8>> {
+        let descriptor = DependencyDescriptor {
+            mandatory_fields: MandatoryDescriptorFields {
+                start_of_frame: true,
+                end_of_frame: true,
+                frame_dependency_template_id: 0,
+                frame_number,
+            },
+            extended_fields: Some(ExtendedDescriptorFields {
+                template_dependency_structure: Some(make_l2t1_structure()),
+                active_decode_targets_bitmask: ActiveDecodeTargetsBitmask::Available {
+                    bitmask: 0b11,
+                    size: 2,
+                },
+                ..Default::default()
+            }),
+        };
+        let mut packet = UnencryptedPacket::with_dependency_descriptor(
+            VP9_PAYLOAD_TYPE,
+            seqnum,
+            0,
+            0x12345678,
+            descriptor,
+            &[],
+        );
+        packet.video_layers_allocation = Some(vec![vec![
+            SpatialLayer {
+                temporal_layer_rates: vec![DataRate::from_kbps(300)],
+                size: None,
+            },
+            SpatialLayer {
+                temporal_layer_rates: vec![DataRate::from_kbps(700)],
+                size: None,
+            },
+        ]]);
+        packet
+    }
+
+    /// 3-DT structure with every target on spatial layer 0, for testing moves between targets
+    /// of the same spatial layer. Its single template marks every target `Switch`, so any frame
+    /// using it completes a pending switch.
+    fn make_3dt_single_layer_structure() -> TemplateDependencyStructure {
+        TemplateDependencyStructure::new(TemplateDependencyStructureFields {
+            template_id_offset: 0,
+            decode_target_count: 3,
+            chain_count: 1,
+            max_layer: Layer::zero(),
+            layers: [Layer::zero()].into(),
+            templates: vec![Template {
+                layer: Layer::zero(),
+                dtis: [Dti::Switch, Dti::Switch, Dti::Switch].into(),
+                fdiffs: Fdiffs::default(),
+                chains: [0u8].into(),
+            }],
+            decode_target_layers: [Layer::zero(), Layer::zero(), Layer::zero()].into(),
+            decode_target_chain_indices: Some([0u8, 0u8, 0u8].into()),
+            resolutions: Some(
+                [Resolution {
+                    width: 640,
+                    height: 360,
+                }]
+                .into(),
+            ),
+        })
+    }
+
+    /// Returns a 3-DT state, with every target on spatial layer 0, whose only receiver is
+    /// being forwarded DT2.
+    fn state_forwarding_dt2() -> (ScalableVideoState, Instant) {
+        let now = Instant::now();
+        let mut state = ScalableVideoState::default();
+        state.add_receiver(DEMUX_A, now);
+
+        let kf = make_keyframe_packet_3dt(1, 0, make_3dt_single_layer_structure());
+        let ext = state.handle_packet(&kf.borrow(), now).unwrap();
+        state
+            .set_decode_target_for_receiver(DEMUX_A, Some(0))
+            .unwrap();
+        state.dispatch_packet(&kf.borrow(), ext, now);
+
+        // Template 0 is a switch point for every target, so this frame completes the switch.
+        state
+            .set_decode_target_for_receiver(DEMUX_A, Some(2))
+            .unwrap();
+        let trigger = make_packet(2, 1, 0, true, true);
+        let ext = state.handle_packet(&trigger.borrow(), now).unwrap();
+        state.dispatch_packet(&trigger.borrow(), ext, now);
+        assert_eq!(
+            state.receivers.get(DEMUX_A).unwrap().active_decode_target,
+            Some(2)
+        );
+        (state, now)
+    }
+
+    #[test]
+    fn test_target_dropped_on_delta_frame_moves_receiver_down_within_its_spatial_layer() {
+        let (mut state, now) = state_forwarding_dt2();
+
+        // The encoder stops DT2 on a delta frame. DT1 is on the same spatial layer and still
+        // produced, so the receiver moves straight down to it and keeps being forwarded,
+        // without a keyframe.
+        let delta = make_packet_with_bitmask(3, 2, 0, 0b011, 3);
+        let ext = state.handle_packet(&delta.borrow(), now).unwrap();
+        assert!(ext.needs_allocation);
+        let fwd = state.dispatch_packet(&delta.borrow(), ext, now);
+
+        assert_eq!(fwd.len(), 1);
+        let receiver = state.receivers.get(DEMUX_A).unwrap();
+        assert_eq!(receiver.active_decode_target, Some(1));
+        assert_eq!(receiver.switch_decode_target, None);
+        assert!(!state.needs_keyframe());
+    }
+
+    #[test]
+    fn test_spatial_layer_dropped_on_delta_frame_stalls_only_its_receivers() {
+        let now = Instant::now();
+        let mut state = ScalableVideoState::default();
+        state.add_receiver(DEMUX_A, now);
+        state.add_receiver(DEMUX_B, now);
+
+        // A is forwarded S1 (DT1) and B is forwarded S0 (DT0).
+        let kf = make_keyframe_packet_l2t1(1, 0);
+        let ext = state.handle_packet(&kf.borrow(), now).unwrap();
+        state
+            .set_decode_target_for_receiver(DEMUX_A, Some(1))
+            .unwrap();
+        state
+            .set_decode_target_for_receiver(DEMUX_B, Some(0))
+            .unwrap();
+        state.dispatch_packet(&kf.borrow(), ext, now);
+        assert!(!state.needs_keyframe());
+
+        // The encoder stops S1 on a delta frame. A can't move down to S0 without a keyframe,
+        // so it's suppressed; B keeps being forwarded S0. Nothing asks for a keyframe yet,
+        // since the allocator hasn't given A a new target.
+        let delta = make_packet_with_bitmask(2, 1, 0, 0b01, 2);
+        let ext = state.handle_packet(&delta.borrow(), now).unwrap();
+        assert!(ext.needs_allocation);
+        let fwd = state.dispatch_packet(&delta.borrow(), ext, now);
+
+        assert_eq!(fwd.len(), 1);
+        assert_eq!(fwd[0].0, DEMUX_B);
+        assert_eq!(
+            state.receivers.get(DEMUX_A).unwrap().active_decode_target,
+            None
+        );
+        assert_eq!(
+            state.receivers.get(DEMUX_B).unwrap().active_decode_target,
+            Some(0)
+        );
+        assert!(!state.needs_keyframe());
+
+        // Once the allocator gives A S0, A waits for a keyframe to switch to it and asks for
+        // one, while B is still forwarded.
+        state
+            .set_decode_target_for_receiver(DEMUX_A, Some(0))
+            .unwrap();
+        let delta = make_packet(3, 2, 0, true, true);
+        let ext = state.handle_packet(&delta.borrow(), now).unwrap();
+        let fwd = state.dispatch_packet(&delta.borrow(), ext, now);
+
+        assert_eq!(fwd.len(), 1);
+        assert_eq!(fwd[0].0, DEMUX_B);
+        assert!(state.needs_keyframe());
     }
 }
