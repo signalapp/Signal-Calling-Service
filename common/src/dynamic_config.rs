@@ -354,7 +354,6 @@ mod tests {
     use once_cell::sync::Lazy;
     use serde::{Deserialize, Serialize};
     use tokio::{
-        io::AsyncWriteExt,
         sync::{Mutex, oneshot},
         time::sleep,
     };
@@ -459,16 +458,13 @@ mod tests {
             }
         }
 
+        // Writes a temporary file and renames it over the config, so the manager never reads a
+        // partly written config.
         async fn write_config<T: Serialize>(config: &T, absolute_path: &str) {
-            let mut f = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(absolute_path)
-                .await
-                .unwrap();
+            let temp_path = format!("{absolute_path}.tmp");
             let value = serde_saphyr::to_string(&config).unwrap();
-            f.write_all(value.as_bytes()).await.unwrap();
+            tokio::fs::write(&temp_path, value).await.unwrap();
+            tokio::fs::rename(&temp_path, absolute_path).await.unwrap();
         }
 
         fn cleanup_config() {
