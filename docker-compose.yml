@@ -80,7 +80,8 @@ services:
     build:
       args:
         rust_flags: -Ctarget-cpu=native
-      dockerfile: frontend/Dockerfile
+      dockerfile: docker/Dockerfile
+      target: frontend
       context: .
     container_name: calling-frontend
     ulimits:
@@ -129,7 +130,8 @@ services:
     build:
       args:
         rust_flags: -Ctarget-cpu=native
-      dockerfile: backend/Dockerfile
+      dockerfile: docker/Dockerfile
+      target: backend
       context: .
     container_name: calling-backend
     ulimits:

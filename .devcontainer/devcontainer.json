@@ -1,0 +1,23 @@
+{
+  "name": "Signal Calling Service",
+  "build": {
+    "dockerfile": "../docker/Dockerfile",
+    "context": "..",
+    "target": "dev"
+  },
+  // Build outside the checkout, so the container's root doesn't own files in its target/.
+  "containerEnv": {
+    "CARGO_TARGET_DIR": "/target"
+  },
+  // Keep downloaded crates and build output across container rebuilds.
+  "mounts": [
+    "source=calling-service-cargo-registry,target=/root/.cargo/registry,type=volume",
+    "source=calling-service-cargo-git,target=/root/.cargo/git,type=volume",
+    "source=calling-service-target,target=/target,type=volume"
+  ],
+  "customizations": {
+    "vscode": {
+      "extensions": ["rust-lang.rust-analyzer"]
+    }
+  }
+}

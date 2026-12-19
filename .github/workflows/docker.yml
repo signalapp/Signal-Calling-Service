@@ -30,7 +30,7 @@ jobs:
       run: gcloud auth configure-docker ${{ vars.DOCKER_HOSTNAME }}
 
     - name: build frontend
-      run: docker build . -f frontend/Dockerfile --build-arg rust_flags=-Ctarget-cpu=skylake -t calling-frontend
+      run: docker build . -f docker/Dockerfile --target frontend --build-arg rust_flags=-Ctarget-cpu=skylake -t calling-frontend
 
     - name: add specified tag
       if: ${{ github.event_name == 'workflow_dispatch' }}
@@ -40,7 +40,7 @@ jobs:
       if: ${{ github.event_name != 'workflow_dispatch' && github.ref_type == 'tag' }}
       env:
         TAG: ${{ github.ref_name }}
-      run: docker tag calling-frontend ${{ vars.DOCKER_HOSTNAME }}${{ vars.DOCKER_PATH }}/frontend:${TAG:1}
+      run: docker tag calling-frontend ${{ vars.DOCKER_HOSTNAME }}${{ vars.DOCKER_PATH }}/frontend:"${TAG:1}"
 
     - name: push frontend
       run: docker push --all-tags ${{ vars.DOCKER_HOSTNAME }}${{ vars.DOCKER_PATH }}/frontend
@@ -64,7 +64,7 @@ jobs:
       run: gcloud auth configure-docker ${{ vars.DOCKER_HOSTNAME }}
 
     - name: build backend
-      run: docker build . -f backend/Dockerfile --build-arg rust_flags=-Ctarget-cpu=skylake -t calling-backend
+      run: docker build . -f docker/Dockerfile --target backend --build-arg rust_flags=-Ctarget-cpu=skylake -t calling-backend
 
     - name: add specified tag
       if: ${{ github.event_name == 'workflow_dispatch' }}
@@ -74,7 +74,7 @@ jobs:
       if: ${{ github.event_name != 'workflow_dispatch' && github.ref_type == 'tag' }}
       env:
         TAG: ${{ github.ref_name }}
-      run: docker tag calling-backend ${{ vars.DOCKER_HOSTNAME }}${{ vars.DOCKER_PATH }}/backend:${TAG:1}
+      run: docker tag calling-backend ${{ vars.DOCKER_HOSTNAME }}${{ vars.DOCKER_PATH }}/backend:"${TAG:1}"
 
     - name: push backend
       run: docker push --all-tags ${{ vars.DOCKER_HOSTNAME }}${{ vars.DOCKER_PATH }}/backend

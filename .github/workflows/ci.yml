@@ -42,3 +42,16 @@ jobs:
       run: cargo test -p calling_common dynamic_config --features=dynamic_config
     - name: Storage tests
       run: cargo test --features=storage-tests -- --test-threads=1
+
+  dockerfile:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Check docker/Dockerfile
+      # Checks each target, and the default target (the last stage), because --check only looks at
+      # the stages a target uses.
+      run: |
+        for target in backend frontend dev; do
+          docker build --check -f docker/Dockerfile --target "$target" .
+        done
+        docker build --check -f docker/Dockerfile .

@@ -46,20 +46,28 @@ to instruct the compiler to optimize for the CPU that is performing the build it
 
 ## For Deployment
 
-Signal uses Docker files to build images for deployment. This uses a multi-stage process,
-creating a stage for building and a runnable image.
+Signal uses `docker/Dockerfile` to build images for deployment. This uses a multi-stage process,
+creating a stage for building and a runnable image. The backend and frontend are separate targets
+that share the build stages.
 
 ### Building the Docker Images
 
 When building the images, we can target that specific CPU (or choose any other that matches the platform where the
 container will be run, such as the Intel Skylake architecture):
 
-    docker build -f backend/Dockerfile --build-arg rust_flags=-Ctarget-cpu=skylake -t signal-calling-backend .
+    docker build -f docker/Dockerfile --target backend --build-arg rust_flags=-Ctarget-cpu=skylake -t signal-calling-backend .
 
 or
 
-    docker build -f frontend/Dockerfile --build-arg rust_flags=-Ctarget-cpu=skylake -t signal-calling-frontend .
+    docker build -f docker/Dockerfile --target frontend --build-arg rust_flags=-Ctarget-cpu=skylake -t signal-calling-frontend .
 
 The ```build-arg``` can also be omitted to maintain maximum compatibility.
 
 _Note: At the time of this writing, the skylake-avx512 target is not compatible with some dependencies._
+
+## Dev container
+
+`.devcontainer/` builds the `dev` target of `docker/Dockerfile`, with the tools CI uses. Downloaded
+crates and build output are kept in Docker volumes across container rebuilds, so the container
+never writes the checkout's `target/`. The storage tests start DynamoDB with
+`docker compose`, so run them on the host.
