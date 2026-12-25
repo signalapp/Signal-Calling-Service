@@ -31,7 +31,6 @@ use crate::{
 const RTCP_HEADER_LEN: usize = 8;
 const RTCP_RECEIVER_REPORT_BLOCK_LEN: usize = 28;
 pub const RTCP_PAYLOAD_TYPE_OFFSET: usize = 1;
-const RTCP_PAYLOAD_LEN_RANGE: Range<usize> = 2..4;
 const RTCP_SENDER_SSRC_RANGE: Range<usize> = 4..8;
 pub const SRTCP_FOOTER_LEN: usize = 4;
 pub const RTCP_TYPE_SENDER_REPORT: u8 = 200;
@@ -185,20 +184,22 @@ impl<'packet> ControlPacket<'packet> {
         key: &Key,
         salt: &Salt,
     ) -> Option<Vec<u8>> {
-        let padded_payload_len = round_up_to_multiple_of::<4>(payload_writer.written_len());
-        let mut serialized =
-            vec![0u8; RTCP_HEADER_LEN + padded_payload_len + SRTP_AUTH_TAG_LEN + SRTCP_FOOTER_LEN];
-        // Spec says "minus 1" including 2-word header, which is really "plus 1" excluding the header.
-        let padded_payload_len_in_words_plus_1 = ((padded_payload_len / 4) + 1) as u16;
+        let payload_len = payload_writer.written_len();
+        let padded_payload_len = round_up_to_multiple_of::<4>(payload_len);
+        // RTCP counts 32-bit words minus one, leaving the sender SSRC and padded payload.
+        let length_in_words = (1 + padded_payload_len / 4) as u16;
+        let header = RtcpHeader::new(is_padded, count_or_format, pt, length_in_words);
+        let packet_len =
+            RTCP_HEADER_LEN + padded_payload_len + SRTP_AUTH_TAG_LEN + SRTCP_FOOTER_LEN;
 
-        serialized[0] = (VERSION << 6) | is_padded_mask(is_padded) | count_or_format;
-        serialized[RTCP_PAYLOAD_TYPE_OFFSET] = pt;
-        serialized[RTCP_PAYLOAD_LEN_RANGE.clone()]
-            .copy_from_slice(&padded_payload_len_in_words_plus_1.to_be_bytes());
-        serialized[RTCP_SENDER_SSRC_RANGE.clone()].copy_from_slice(&sender_ssrc.to_be_bytes());
-        // TODO: Make this more efficient by copying less.
-        serialized[RTCP_HEADER_LEN..][..payload_writer.written_len()]
-            .copy_from_slice(&payload_writer.to_vec());
+        let mut serialized = Vec::with_capacity(packet_len);
+        header.write(&mut serialized);
+        sender_ssrc.write(&mut serialized);
+        payload_writer.write(&mut serialized);
+        assert_eq!(serialized.len(), RTCP_HEADER_LEN + payload_len);
+
+        // Zero-fill padding and leave room for the authentication tag and footer.
+        serialized.resize(packet_len, 0);
 
         Self::encrypt(serialized, sender_ssrc, srtcp_index, key, salt)
     }
@@ -2303,6 +2304,34 @@ mod test {
         report_sender.remember_report_block(block(2000, frac_loss - 1, 0), at(1400));
         report_sender.remember_report_block(block(10, frac_loss, 0), at(1500));
         assert_eq!(Some(frac_loss), last_frac(&report_sender));
+    }
+
+    #[test]
+    fn test_serialize_and_encrypt_payload_alignment() {
+        let (_, encrypt) = new_srtp_keys(0);
+        let key = &encrypt.rtcp.key;
+        let salt = &encrypt.rtcp.salt;
+        let data = [0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+        for (len, words) in [(0, 1u8), (1, 2), (2, 2), (3, 2), (4, 2), (5, 3)] {
+            let payload = &data[..len];
+            let index = len as u32;
+            let packet = ControlPacket::serialize_and_encrypt(
+                206, 1, false, 0x01020304, payload, index, key, salt,
+            )
+            .unwrap();
+
+            let mut expected = vec![0x81, 206, 0, words, 1, 2, 3, 4];
+            expected.extend_from_slice(payload);
+            expected.resize(
+                (usize::from(words) + 1) * 4 + SRTP_AUTH_TAG_LEN + SRTCP_FOOTER_LEN,
+                0,
+            );
+            assert_eq!(
+                packet,
+                ControlPacket::encrypt(expected, 0x01020304, index, key, salt).unwrap(),
+                "payload length {len}"
+            );
+        }
     }
 
     #[test]
